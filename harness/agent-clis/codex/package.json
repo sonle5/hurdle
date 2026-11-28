@@ -1,0 +1,8 @@
+{
+  "name": "hurdle-agent-cli-codex",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@openai/codex": "0.159.3"
+  }
+}

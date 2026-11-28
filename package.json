@@ -33,6 +33,7 @@
     "docs/sandbox-setup.md",
     "docs/together-socket.md",
     "harness/bin",
+    "harness/agent-clis",
     "harness/index.mjs",
     "harness/lib",
     "harness/local-result-store-reader.mjs",

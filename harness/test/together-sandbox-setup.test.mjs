@@ -8,12 +8,14 @@ import test from "node:test";
 import { createFrameworkCli } from "../bin/hurdle.mjs";
 import { initializeSuite } from "../lib/starter-suite.mjs";
 import {
+  AGENT_CLI_ROOT,
   IMAGE_CONTEXT_FILES,
   TOGETHER_SERVER_COMMAND,
   togetherImageDockerfile,
   togetherSandboxDockerfile,
   writeTogetherImageContext,
 } from "../lib/together-sandbox-setup.mjs";
+import { SETUP_AGENT_INTEGRITY, SETUP_AGENT_PACKAGES } from "../lib/managed-images.mjs";
 
 async function fixture(t, example = "copy-message") {
   const root = await mkdtemp(join(tmpdir(), "hurdle-together-setup-test-"));
@@ -168,7 +170,7 @@ test("Together setup refuses a dsh Suite before writing anything", async (t) => 
   assert.equal(await cli.main(["setup", "--sandbox", "together", "--yes", "--json"], f.io), 1, f.output());
   const report = JSON.parse(f.output());
   assert.equal(report.error.code, "setup.agent");
-  assert.match(report.error.message, /not in the Together sandbox image yet/);
+  assert.equal(report.error.message, "DeepSeek Harness (dsh) is unverified in the Together sandbox; run dsh Suites with the local runtime or the Kubernetes sandbox.");
   assert.equal(existsSync(f.runtimePath), false);
 });
 
@@ -178,18 +180,58 @@ test("Together Dockerfile includes pinned agents and Linux controller dependenci
     "codex",
     "claude-code",
   ]);
-  assert.match(text, /FROM node:22-bookworm/);
+  // dsh needs Node >=24.9.0; the base is pinned by its multi-arch index digest.
+  assert.match(text, /^FROM node:24\.22\.3-bookworm@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623\n/);
   assert.match(text, /util-linux passwd/);
   assert.match(text, /passwd iptables/);
-  assert.match(text, /@anthropic-ai\/claude-code@2\.1\.288/);
-  assert.match(text, /@openai\/codex@0\.159\.3/);
+  assert.match(text, /\nRUN cd \/opt\/agent-clis\/claude-code && npm ci /);
+  assert.match(text, /\nRUN cd \/opt\/agent-clis\/codex && npm ci /);
+  assert.doesNotMatch(text, /agent-clis\/dsh/);
   assert.throws(() => togetherSandboxDockerfile(["unknown-agent"]));
+});
+
+test("each Agent CLI lockfile pins its exact version and integrity, and every dependency by integrity", async () => {
+  assert.equal(SETUP_AGENT_PACKAGES.dsh, "@deepseek-ai/dsh@0.2.2-rc.3");
+  assert.deepEqual(Object.keys(SETUP_AGENT_INTEGRITY).sort(), Object.keys(SETUP_AGENT_PACKAGES).sort());
+  for (const [id, spec] of Object.entries(SETUP_AGENT_PACKAGES)) {
+    const at = spec.lastIndexOf("@");
+    const [name, version] = [spec.slice(0, at), spec.slice(at + 1)];
+    assert.match(version, /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/, `${id} is an exact pin`);
+    const manifest = JSON.parse(await readFile(join(AGENT_CLI_ROOT, id, "package.json"), "utf8"));
+    assert.deepEqual(manifest.dependencies, { [name]: version });
+    const lock = JSON.parse(await readFile(join(AGENT_CLI_ROOT, id, "package-lock.json"), "utf8"));
+    assert.equal(lock.lockfileVersion, 3);
+    assert.deepEqual(lock.packages[""].dependencies, { [name]: version });
+    const top = lock.packages[`node_modules/${name}`];
+    assert.equal(top.version, version);
+    assert.equal(top.integrity, SETUP_AGENT_INTEGRITY[id], `${id} lockfile integrity is the pinned one`);
+    for (const [path, entry] of Object.entries(lock.packages)) {
+      if (!path) continue;
+      assert.match(entry.integrity ?? "", /^sha512-[A-Za-z0-9+/]{86}==$/, `${id} ${path} has a sha512 integrity`);
+      assert.ok(entry.resolved?.startsWith("https://registry.npmjs.org/"), `${id} ${path} resolves from the registry`);
+    }
+  }
+  const text = togetherSandboxDockerfile(["dsh", "codex", "claude-code"]);
+  // Installs only from the lockfiles, never by registry name or range.
+  assert.deepEqual(text.split("\n").filter(line => /\bnpm\b/.test(line)), [
+    "RUN cd /opt/agent-clis/claude-code && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/claude-code/node_modules/.bin/claude /usr/local/bin/claude",
+    "RUN cd /opt/agent-clis/codex && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/codex/node_modules/.bin/codex /usr/local/bin/codex",
+    "RUN cd /opt/agent-clis/dsh && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/dsh/node_modules/.bin/dsh /usr/local/bin/dsh",
+  ]);
+  assert.ok(text.indexOf("COPY agent-clis/ /opt/agent-clis/") < text.indexOf("npm ci"));
 });
 
 test("the Together image context bakes in the sandbox server and everything it loads", async (t) => {
   const context = await mkdtemp(join(tmpdir(), "hurdle-image-context-test-"));
   t.after(() => rm(context, { recursive: true, force: true }));
   await writeTogetherImageContext(context, ["claude-code", "codex"]);
+  for (const id of ["claude-code", "codex"])
+    for (const file of ["package.json", "package-lock.json"])
+      assert.equal(
+        await readFile(join(context, "agent-clis", id, file), "utf8"),
+        await readFile(join(AGENT_CLI_ROOT, id, file), "utf8"),
+      );
+  assert.equal(existsSync(join(context, "agent-clis", "dsh")), false);
 
   const dockerfile = await readFile(join(context, "Dockerfile"), "utf8");
   assert.equal(dockerfile, togetherImageDockerfile(["claude-code", "codex"]));

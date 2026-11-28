@@ -34,6 +34,7 @@ async function fakeCluster(t, {
   lingerPolls = 0,
   quotaFullCreates = 0,
   hangGets = false,
+  runTask = async () => ({ ok: true }),
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "hurdle-k8s-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -46,6 +47,9 @@ async function fakeCluster(t, {
   let portForwards = 0;
   let deletes = 0;
   let creates = 0;
+  let refuseForwards = false;
+  let swallowed = null;
+  const forwards = new Set();
   const hung = [];
   const authorized = (request) => request.headers.authorization === `Bearer ${API_TOKEN}`;
   const podPath = /^\/api\/v1\/namespaces\/hurdle\/pods(?:\/([a-z0-9-]+))?(?:\/(portforward))?$/;
@@ -79,13 +83,15 @@ async function fakeCluster(t, {
       const controlToken = pod.spec.containers[0].env.find((entry) => entry.name === "HURDLE_SANDBOX_CONTROL_TOKEN").value;
       const server = createSandboxServer({
         controlToken,
-        runTask: async (job) => { jobs.push(job); return { ok: true }; },
+        runTask: async (job, callbacks) => { jobs.push(job); return runTask(job, callbacks); },
         port: 0,
         flowPort: 0,
         enginePort: 0,
         caPath: join(taskRoot, "guardian-ca.pem"),
         writeRoots: [taskRoot],
         readRoots: [artifactRoot],
+        // As the pod's bin starts it: a dropped controller may come back.
+        reconnectWindowMs: 60_000,
       });
       const { port } = await server.listen({ host: "127.0.0.1" });
       pods.set(pod.metadata.name, { pod, server, port, polls: 0 });
@@ -129,7 +135,7 @@ async function fakeCluster(t, {
       const portFrame = (channel) => Buffer.from([channel, 18083 & 0xff, 18083 >> 8]);
       ws.send(portFrame(0));
       ws.send(portFrame(1));
-      if (portForwards <= refusePortForward) {
+      if (portForwards <= refusePortForward || refuseForwards) {
         // As kubelet reports a port nothing listens on yet.
         ws.send(Buffer.concat([Buffer.from([1]), Buffer.from("connection refused")]));
         ws.close();
@@ -137,11 +143,16 @@ async function fakeCluster(t, {
       }
       // A sandbox that accepts the stream but never answers the upgrade.
       if (hangSandbox) return;
+      forwards.add(ws);
+      ws.once("close", () => forwards.delete(ws));
       const tcp = net.connect(entry.port, "127.0.0.1");
       tcp.on("data", (data) => ws.send(Buffer.concat([Buffer.from([0]), data])));
       tcp.on("close", () => ws.close());
       tcp.on("error", () => ws.terminate());
-      ws.on("message", (data) => { if (data[0] === 0) tcp.write(data.subarray(1)); });
+      ws.on("message", (data) => {
+        if (swallowed) { swallowed.frames += 1; return; }
+        if (data[0] === 0) tcp.write(data.subarray(1));
+      });
       ws.on("close", () => tcp.destroy());
     });
   });
@@ -162,6 +173,12 @@ async function fakeCluster(t, {
     portForwards: () => portForwards,
     deletes: () => deletes,
     creates: () => creates,
+    // As a port-forward drops when the API server restarts or the network blips.
+    dropPortForwards: () => { swallowed = null; for (const ws of forwards) ws.terminate(); },
+    // As a connection that is already dead loses what the controller sends
+    // until the drop is noticed. Returns how many frames were lost so far.
+    swallowForwards: () => { swallowed = { frames: 0 }; return () => swallowed?.frames ?? 0; },
+    refuseForwards: (value) => { refuseForwards = value; },
   };
 }
 
@@ -174,6 +191,18 @@ function provider(cluster, options = {}) {
     ...options,
   });
 }
+
+async function until(predicate) {
+  for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  return predicate();
+}
+
+// A reply that never comes fails the test instead of hanging it.
+const within = (promise, ms = 5_000) => Promise.race([
+  promise,
+  new Promise((_resolve, reject) => setTimeout(() => reject(new Error(`no reply within ${ms} ms`)), ms).unref()),
+]);
 
 const acquireOptions = (cluster) => ({
   apiServer: cluster.apiServer,
@@ -237,6 +266,16 @@ test("a cell gets its own CPU-node pod and talks to it through the port-forward"
   assert.equal(await pods.isDisposed(resource), true);
 });
 
+test("the pod's deadline follows a lifetime up to 26 hours", async (t) => {
+  const cluster = await fakeCluster(t);
+  const pods = provider(cluster);
+  const resource = await pods.acquire({ ...acquireOptions(cluster), maxLifetimeMs: 93_600_000 });
+  t.after(() => resource.close());
+  const [{ pod }] = cluster.pods.values();
+  assert.equal(pod.spec.activeDeadlineSeconds, 93_600);
+  await pods.dispose(resource);
+});
+
 test("the port-forward is retried until the sandbox server listens", async (t) => {
   const cluster = await fakeCluster(t, { refusePortForward: 2 });
   const pods = provider(cluster);
@@ -244,6 +283,127 @@ test("the port-forward is retried until the sandbox server listens", async (t) =
   t.after(() => resource.close());
   assert.equal(cluster.portForwards(), 3);
   assert.deepEqual(await resource.step({ kind: "noop" }), { ok: true });
+});
+
+test("a dropped port-forward is re-established and the run resumes", async (t) => {
+  let release;
+  const cluster = await fakeCluster(t, {
+    runTask: async (job, { onStdout }) => {
+      if (job.kind !== "wait") return { ok: true };
+      await new Promise((resolve) => { release = resolve; });
+      onStdout("after\n");
+      return { waited: true };
+    },
+  });
+  const pods = provider(cluster);
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  assert.deepEqual(await resource.step({ kind: "noop" }), { ok: true });
+
+  // Dropped while idle: nothing failed, so the drop alone does not taint the run.
+  cluster.dropPortForwards();
+  assert.equal(await until(() => resource.connectionIssues.length === 2), true);
+  assert.deepEqual(await resource.step({ kind: "noop" }), { ok: true });
+  assert.equal(cluster.portForwards(), 2);
+  assert.deepEqual(resource.connectionIssues.map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "unknown"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
+
+  // Dropped while a step runs, which finishes before the controller is back:
+  // the server holds the step's reply and sends it on the new connection, but
+  // what the step wrote meanwhile is gone, so the drop makes the run incomplete.
+  const output = [];
+  const step = resource.step({ kind: "wait" }, { onStdout: (text) => output.push(text) });
+  assert.equal(await until(() => typeof release === "function"), true);
+  cluster.refuseForwards(true);
+  const forwards = cluster.portForwards();
+  cluster.dropPortForwards();
+  // Two refused attempts: the old connection is gone on both sides.
+  assert.equal(await until(() => cluster.portForwards() >= forwards + 2), true);
+  assert.equal(resource.connectionIssues.length, 3);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  cluster.refuseForwards(false);
+  assert.deepEqual(await within(step), { waited: true });
+  assert.equal(resource.connectionIssues.length, 4);
+  assert.deepEqual(output, []);
+  assert.deepEqual(resource.connectionIssues.slice(2).map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "incomplete"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
+  assert.match(resource.connectionIssues[2].message, /output the running step wrote/);
+
+  // Dropped while a step runs that is still running once the controller is
+  // back: the server reports it as running, so it stays pending and its reply
+  // arrives on the new connection.
+  release = undefined;
+  const survivor = resource.step({ kind: "wait" });
+  assert.equal(await until(() => typeof release === "function"), true);
+  cluster.dropPortForwards();
+  assert.equal(await until(() => resource.connectionIssues.length === 6), true);
+  release();
+  assert.deepEqual(await within(survivor), { waited: true });
+  assert.deepEqual(resource.connectionIssues.slice(4).map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "incomplete"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
+  await pods.dispose(resource);
+});
+
+test("a step lost on the wire before the server took it fails once the connection is back", async (t) => {
+  const cluster = await fakeCluster(t);
+  const pods = provider(cluster);
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  const lost = cluster.swallowForwards();
+  const step = resource.step({ kind: "lost" });
+  step.catch(() => {});
+  assert.equal(await until(() => lost() > 0), true);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  cluster.dropPortForwards();
+  await assert.rejects(within(step), /connection dropped before the operation reached it/);
+  assert.equal(cluster.jobs.some((job) => job.kind === "lost"), false);
+  assert.deepEqual(resource.connectionIssues.map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "incomplete"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
+  // The run goes on over the new connection.
+  assert.deepEqual(await resource.step({ kind: "noop" }), { ok: true });
+  await pods.dispose(resource);
+});
+
+test("a pod that cannot be reached again within the window stops the run as the platform's failure", async (t) => {
+  const cluster = await fakeCluster(t);
+  const pods = provider(cluster, { reconnectWindowMs: 200 });
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  cluster.refuseForwards(true);
+  cluster.dropPortForwards();
+  await assert.rejects(resource.step({ kind: "noop" }), (error) => (
+    error.code === "environment.platform-stopped" && /stopped by the platform, not by the Agent/.test(error.message)
+  ));
+  assert.equal(resource.closed, true);
+  assert.throws(() => resource.assertEgressHealthy(), (error) => error.code === "environment.platform-stopped");
+  assert.deepEqual(resource.connectionIssues.map(({ code }) => code), ["environment.connection-dropped"]);
+  assert.ok(cluster.portForwards() > 2);
+  await pods.dispose(resource);
+  assert.equal(cluster.pods.size, 0);
+});
+
+test("the reconnect secret never reaches the Agent's environment", async (t) => {
+  const cluster = await fakeCluster(t);
+  const pods = provider(cluster);
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  const [{ pod }] = cluster.pods.values();
+  const controlToken = pod.spec.containers[0].env.find((entry) => entry.name === "HURDLE_SANDBOX_CONTROL_TOKEN").value;
+  await pods.run(resource, { launchPlan: { command: "agent", args: [], env: { KEPT: "host" }, timeoutMs: 1000 }, environment: { AGENT: "1" } });
+  const agent = cluster.jobs.find((job) => job.kind === "agent");
+  assert.deepEqual(agent.environment, { AGENT: "1" });
+  assert.doesNotMatch(JSON.stringify(cluster.jobs), new RegExp(controlToken));
+  assert.equal(JSON.stringify(resource).includes(controlToken), false);
+  await pods.dispose(resource);
 });
 
 test("a pod that cannot start fails the cell and is deleted", async (t) => {
@@ -383,7 +543,10 @@ test("Kubernetes settings pin the API server, namespace, image and nodes", () =>
   refused({ caFile: "ca.pem" }, /absolute path/);
   refused({ nodeSelector: {} }, /nodeSelector/);
   refused({ nodeSelector: { workload: 1 } }, /nodeSelector/);
-  refused({ maxLifetimeMs: 3_600_001 }, /maxLifetimeMs/);
+  refused({ maxLifetimeMs: 999 }, /maxLifetimeMs/);
+  refused({ maxLifetimeMs: 93_600_001 }, /maxLifetimeMs must be an integer from 1000 to 93600000/);
+  refused({ maxLifetimeMs: "3600000" }, /maxLifetimeMs/);
+  assert.equal(normalizeKubernetesSettings({ maxLifetimeMs: 93_600_000 }, base).maxLifetimeMs, 93_600_000);
   refused({ cpu: "0" }, /cpu/);
   refused({ cpu: 2 }, /cpu/);
   refused({ memory: "2G" }, /memory/);

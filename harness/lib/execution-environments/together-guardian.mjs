@@ -94,12 +94,24 @@ async function waitForLocalPort(port, child, signal) {
 // leaving time to drain and seal its journal.
 const LIFETIME_GRACE_MS = 10 * 60_000;
 const DEFAULT_LIFETIME_MS = 60 * 60_000;
+// The longest sandbox lifetime any environment may select (Kubernetes' cap).
+export const MAX_SANDBOX_LIFETIME_MS = 26 * 60 * 60_000;
+// A Guardian stops by its lifetime plus the grace. The hour's margin covers
+// the controller's drain and seal after that stop, so no live run's
+// directory is ever this old.
+export const STALE_GUARDIAN_DIRECTORY_MS = MAX_SANDBOX_LIFETIME_MS + LIFETIME_GRACE_MS + 60 * 60_000;
 const GUARDIAN_DIRECTORY_PREFIX = "hurdle-guardian-";
+const OPERATOR_MODEL_POLICY = ["TAE_EGRESS_UPSTREAMS", "TAE_EGRESS_TOKEN_CEILING", "TAE_EGRESS_USAGE_LOG"];
 
-// A Guardian directory holds the per-run CA key. Ones this old belong to no
-// live Guardian, since each stops by its lifetime limit; remove them, for
-// example after the machine lost power mid-run.
-export async function sweepStaleGuardianDirectories(root = tmpdir(), { now = Date.now(), maxAgeMs = 26 * 60 * 60_000 } = {}) {
+export function operatorModelPolicy(env = process.env) {
+  return Object.fromEntries(OPERATOR_MODEL_POLICY.filter((name) => env[name]).map((name) => [name, env[name]]));
+}
+
+// A Guardian directory holds the per-run CA key. Ones older than
+// STALE_GUARDIAN_DIRECTORY_MS belong to no live Guardian; remove them, for
+// example after the machine lost power mid-run. Appends to the journal do not
+// touch the directory's mtime, so its age counts from the Guardian's start.
+export async function sweepStaleGuardianDirectories(root = tmpdir(), { now = Date.now(), maxAgeMs = STALE_GUARDIAN_DIRECTORY_MS } = {}) {
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(GUARDIAN_DIRECTORY_PREFIX)) continue;
@@ -242,6 +254,9 @@ export function createTogetherGuardianController({
             TAE_EGRESS_EXIT_WITH_CONTROLLER: "1",
             TAE_EGRESS_CLEANUP_DIR: directory,
             TAE_EGRESS_MAX_LIFETIME_S: String(Math.ceil((maxLifetimeMs + LIFETIME_GRACE_MS) / 1000)),
+            // Operator model routes, token ceiling and usage log, from this
+            // controller's own environment only; the Guardian validates them.
+            ...operatorModelPolicy(),
           },
         });
         session.proxy.once("error", () => {});
