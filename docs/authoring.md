@@ -413,7 +413,10 @@ A Suite `model` that exactly one provider lists runs on that provider;
 A provider may set only `api`, `baseURL`, `apiKeyEnv`, `models`, `compat`,
 `retryPolicy`, and `displayName` (no literal `headers`), may not be named
 `deepseek-official` or `deepseek-account`, and its `baseURL` must be `https`,
-or `http` on `127.0.0.1`, with no credentials or query. An `effort` must be one the model
+or `http` on `127.0.0.1`, with no credentials or query. `127.0.0.1` works
+only with the local runtime: in a sandbox it is the sandbox's own loopback, so
+readiness and launch refuse it there; name the provider's https host and let
+the Guardian upstream map route it to Composer. An `effort` must be one the model
 lists in `reasoningEfforts`. Token counts are a lower bound: a step whose usage
 dsh omits is not counted. dsh also loads a `.env` file in the workspace
 without overriding the variables Hurdle passes, so a Task fixture should not

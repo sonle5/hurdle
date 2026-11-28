@@ -147,8 +147,8 @@ export async function checkAgentReadiness({
         }
       }
     } else if (dsh && runtimeProfile.environment.kind !== "kubernetes") {
-      // The managed image carries dsh; Together's own sandbox image does not.
-      checks.push(result("fail", "agent.environment-unsupported", `${label} is not in the ${sandboxLabel} image yet. Run dsh Suites with the local runtime.`));
+      // The shared image carries dsh, but it is unverified on Together.
+      checks.push(result("fail", "agent.environment-unsupported", `${label} is unverified in the ${sandboxLabel}. Run dsh Suites with the local runtime or the Kubernetes sandbox.`));
       continue;
     } else {
       // A host CLI probe is inapplicable; run observes startup inside the VM.
@@ -166,7 +166,7 @@ export async function checkAgentReadiness({
         const providers = readDshProviders(runtimeEnv);
         keyNames = [...new Set(agentSelections
           .filter(value => value.adapterId === adapterId)
-          .map(value => resolveDshLaunch(providers, value.requestedModel ?? null, value.settings?.effort).apiKeyEnv))];
+          .map(value => resolveDshLaunch(providers, value.requestedModel ?? null, value.settings?.effort, runtimeProfile.environment.kind).apiKeyEnv))];
       } catch (error) {
         checks.push(result("fail", "agent.dsh-provider", `${label}: ${error.message}`));
         continue;

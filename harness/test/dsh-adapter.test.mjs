@@ -247,7 +247,7 @@ test("dsh refuses unsafe or malformed provider files", () => {
   assert.throws(() => readDshProviders(envWith(), fileReader({ providers: {}, extra: 1 })), /exactly/);
 });
 
-test("dsh baseURL rules: https, or http on 127.0.0.1 only; no credentials, query or fragment", () => {
+test("dsh baseURL rules: https, or http on 127.0.0.1 only; no credentials, query or fragment (loopback is local-runtime only, below)", () => {
   const base = PROVIDERS.providers["one-nexus"];
   const read = (baseURL) => readDshProviders(envWith(), fileReader({ providers: { p: { ...base, baseURL } } }));
   for (const baseURL of ["https://gw.example.test/v1", "http://127.0.0.1:8317/v1"])
@@ -284,6 +284,15 @@ test("dsh routes only the selected provider's key and writes only its definition
 
   const loopback = adapter.createLaunchPlan({ prompt: "", requestedModel: "nexus13/claude-opus-5-5", settings: {} });
   assert.deepEqual(loopback.credentialRoutes, [{ environmentName: "CLIPROXY_API_KEY", hosts: ["127.0.0.1"], headerNames: ["x-api-key", "authorization"] }]);
+  // Per environment: loopback is a local-runtime feature; a sandbox cannot reach the host's loopback.
+  const inEnvironment = (environmentId, requestedModel) => adapter.createLaunchPlan({
+    prompt: "", requestedModel, settings: {}, snapshot: { environment: { environmentId, settings: {} } },
+  });
+  assert.equal(inEnvironment("local", "nexus13/claude-opus-5-5").credentialRoutes[0].hosts[0], "127.0.0.1");
+  for (const environmentId of ["kubernetes", "together"])
+    assert.throws(() => inEnvironment(environmentId, "nexus13/claude-opus-5-5"),
+      new RegExp(`baseURL is on 127\\.0\\.0\\.1, which the ${environmentId} sandbox cannot reach; use the provider's https host`));
+  assert.equal(inEnvironment("kubernetes", "dsv41f").credentialRoutes[0].hosts[0], "gw.example.test");
   assert.throws(
     () => adapter.createLaunchPlan({ prompt: "", requestedModel: "nexus13/claude-opus-5-5", settings: { effort: "high" } }),
     /does not offer effort 'high'/,

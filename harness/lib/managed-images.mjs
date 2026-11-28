@@ -1,5 +1,7 @@
 // Agent CLIs baked into Hurdle's sandbox image, each pinned by exact version
-// and by its registry tarball integrity, which the image build checks.
+// and by its registry tarball integrity. harness/agent-clis/<id>/package-lock.json
+// records the same pin and pins every dependency by version and integrity too;
+// the image installs from it with npm ci, which refuses any mismatch.
 export const SETUP_AGENT_PACKAGES = Object.freeze({
   "claude-code": "@anthropic-ai/claude-code@2.1.288",
   codex: "@openai/codex@0.159.3",

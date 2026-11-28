@@ -2,7 +2,7 @@ import { mkdir, copyFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseProjectEnvironment } from "./project-environment.mjs";
-import { SETUP_AGENT_PACKAGES, SETUP_AGENT_INTEGRITY } from "./managed-images.mjs";
+import { SETUP_AGENT_PACKAGES } from "./managed-images.mjs";
 import { normalizeTogetherSettings } from "./execution-environments/together.mjs";
 import { asset } from "./execution-environments/guardian.mjs";
 import { ensureHostGuardianRuntime } from "./host-guardian-runtime.mjs";
@@ -37,24 +37,23 @@ import {
 
 const setupError = (code, message) =>
   Object.assign(new Error(message), { code });
+// Each Agent CLI's lockfile, generated with `npm install --package-lock-only
+// --ignore-scripts`, pins its whole tree by version and sha512 integrity.
+export const AGENT_CLI_ROOT = resolve(import.meta.dirname, "..", "agent-clis");
+const AGENT_CLI_BINS = Object.freeze({ "claude-code": "claude", codex: "codex", dsh: "dsh" });
 export function togetherSandboxDockerfile(agents) {
   const selected = [...new Set(agents)].sort();
   if (!selected.length || selected.some((id) => !SETUP_AGENT_PACKAGES[id]))
     throw setupError("setup.agent", "This Suite selects an unsupported Agent.");
-  const specs = selected.map((id) => SETUP_AGENT_PACKAGES[id]);
-  // npm pack names scoped @scope/name@version as scope-name-version.tgz.
-  const files = specs.map((spec) => {
-    const at = spec.lastIndexOf("@");
-    return `${spec.slice(1, at).replace("/", "-")}-${spec.slice(at + 1)}.tgz`;
-  });
-  const sums = selected.map((id, index) =>
-    `${Buffer.from(SETUP_AGENT_INTEGRITY[id].slice("sha512-".length), "base64").toString("hex")}  ${files[index]}`);
   return [
     // dsh needs Node >=24.9.0.
-    "FROM node:24-bookworm",
+    "FROM node:24.22.3-bookworm@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
     "RUN apt-get update && apt-get install -y python3 iproute2 curl jq git ca-certificates util-linux passwd iptables && rm -rf /var/lib/apt/lists/*",
-    // Each Agent tarball must match its pinned registry integrity before install.
-    `RUN mkdir /tmp/agent-packages && cd /tmp/agent-packages && npm pack --silent ${specs.join(" ")} && printf '%s\\n' ${sums.map((sum) => `'${sum}'`).join(" ")} | sha512sum --check --strict - && npm install --global ${files.map((file) => `./${file}`).join(" ")} && cd / && rm -rf /tmp/agent-packages`,
+    "COPY agent-clis/ /opt/agent-clis/",
+    // npm ci fails unless every tarball matches its lockfile integrity, so only
+    // pinned code is installed and runs install scripts.
+    ...selected.map((id) =>
+      `RUN cd /opt/agent-clis/${id} && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/${id}/node_modules/.bin/${AGENT_CLI_BINS[id]} /usr/local/bin/${AGENT_CLI_BINS[id]}`),
     "RUN install -d -o root -g root -m 0755 /home/user",
     "WORKDIR /home/user",
     "",
@@ -113,6 +112,11 @@ export async function writeTogetherImageContext(directory, agents) {
   }
   for (const file of ["package.json", "package-lock.json"])
     await copyFile(asset("agent-node-runtime", file), join(root, file));
+  for (const id of new Set(agents)) {
+    await mkdir(join(directory, "agent-clis", id), { recursive: true });
+    for (const file of ["package.json", "package-lock.json"])
+      await copyFile(join(AGENT_CLI_ROOT, id, file), join(directory, "agent-clis", id, file));
+  }
 }
 
 export async function setupTogetherSandbox(
@@ -150,7 +154,7 @@ export async function setupTogetherSandbox(
     if (ids.includes("dsh"))
       throw setupError(
         "setup.agent",
-        "DeepSeek Harness (dsh) is not in the Together sandbox image yet; run dsh Suites with the local runtime.",
+        "DeepSeek Harness (dsh) is unverified in the Together sandbox; run dsh Suites with the local runtime or the Kubernetes sandbox.",
       );
     const tasks = authored.defaults.taskIds.map(
       (id) => authored.value.definition.tasks[id],
