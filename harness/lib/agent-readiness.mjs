@@ -146,8 +146,9 @@ export async function checkAgentReadiness({
           checks.push(result("warning", "agent.model-unlisted", `The installed Codex does not list ${unlisted.join(", ")}, so it runs without that model's metadata and may lack tools such as apply_patch. Update Codex, or pick a model from \`${cliExecutable(cwd)} models --agent codex\`.`));
         }
       }
-    } else if (dsh) {
-      checks.push(result("fail", "agent.environment-unsupported", `${label} is not in the ${sandboxLabel} image yet. Run dsh Suites with the local runtime.`));
+    } else if (dsh && runtimeProfile.environment.kind !== "kubernetes") {
+      // The shared image carries dsh, but it is unverified on Together.
+      checks.push(result("fail", "agent.environment-unsupported", `${label} is unverified in the ${sandboxLabel}. Run dsh Suites with the local runtime or the Kubernetes sandbox.`));
       continue;
     } else {
       // A host CLI probe is inapplicable; run observes startup inside the VM.
@@ -165,7 +166,7 @@ export async function checkAgentReadiness({
         const providers = readDshProviders(runtimeEnv);
         keyNames = [...new Set(agentSelections
           .filter(value => value.adapterId === adapterId)
-          .map(value => resolveDshLaunch(providers, value.requestedModel ?? null, value.settings?.effort).apiKeyEnv))];
+          .map(value => resolveDshLaunch(providers, value.requestedModel ?? null, value.settings?.effort, runtimeProfile.environment.kind).apiKeyEnv))];
       } catch (error) {
         checks.push(result("fail", "agent.dsh-provider", `${label}: ${error.message}`));
         continue;

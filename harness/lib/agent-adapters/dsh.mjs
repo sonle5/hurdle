@@ -222,9 +222,17 @@ function reasoningEffort(selection, effort) {
 }
 
 // The provider, model, and reasoning level a launch uses. Readiness calls this
-// too, so a selection it passes does not fail at launch.
-export function resolveDshLaunch(providers, requestedModel, effort) {
+// too, so a selection it passes does not fail at launch. Outside the local
+// runtime 127.0.0.1 is the sandbox's own loopback, where no provider listens
+// and the Guardian never sees the request, so a loopback provider is refused.
+export function resolveDshLaunch(providers, requestedModel, effort, environmentKind = "local") {
   const selection = resolveDshModel(providers, requestedModel);
+  if (environmentKind !== "local" && selection.definition !== null
+    && LOOPBACK_HOSTS.has(new URL(selection.definition.baseURL).hostname)) {
+    throw new RunSelectionInputError(
+      `dsh provider '${selection.provider}' baseURL is on 127.0.0.1, which the ${environmentKind} sandbox cannot reach; use the provider's https host and let the Guardian upstream map route it to Composer`,
+    );
+  }
   return { ...selection, reasoningEffort: reasoningEffort(selection, effort) };
 }
 
@@ -417,6 +425,7 @@ export function createDshAdapter({
     normalizeSettings: normalizeDshSettings,
     createLaunchPlan({
       prompt,
+      snapshot,
       requestedModel,
       settings,
       resources = { skills: [], mcpServers: [] },
@@ -431,7 +440,7 @@ export function createDshAdapter({
         );
       }
       const normalized = normalizeDshSettings({ requestedModel, settings });
-      const selection = resolveDshLaunch(providers, normalized.requestedModel, normalized.settings.effort);
+      const selection = resolveDshLaunch(providers, normalized.requestedModel, normalized.settings.effort, snapshot?.environment?.environmentId);
       // Only the selected provider's key reaches dsh, routed to its host.
       const key = runtimeEnv[selection.apiKeyEnv];
       const env = isNonblankString(key)

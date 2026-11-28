@@ -37,14 +37,23 @@ import {
 
 const setupError = (code, message) =>
   Object.assign(new Error(message), { code });
+// Each Agent CLI's lockfile, generated with `npm install --package-lock-only
+// --ignore-scripts`, pins its whole tree by version and sha512 integrity.
+export const AGENT_CLI_ROOT = resolve(import.meta.dirname, "..", "agent-clis");
+const AGENT_CLI_BINS = Object.freeze({ "claude-code": "claude", codex: "codex", dsh: "dsh" });
 export function togetherSandboxDockerfile(agents) {
   const selected = [...new Set(agents)].sort();
   if (!selected.length || selected.some((id) => !SETUP_AGENT_PACKAGES[id]))
     throw setupError("setup.agent", "This Suite selects an unsupported Agent.");
   return [
-    "FROM node:22-bookworm",
+    // dsh needs Node >=24.9.0.
+    "FROM node:24.22.3-bookworm@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
     "RUN apt-get update && apt-get install -y python3 iproute2 curl jq git ca-certificates util-linux passwd iptables && rm -rf /var/lib/apt/lists/*",
-    `RUN npm install --global ${selected.map((id) => SETUP_AGENT_PACKAGES[id]).join(" ")}`,
+    "COPY agent-clis/ /opt/agent-clis/",
+    // npm ci fails unless every tarball matches its lockfile integrity, so only
+    // pinned code is installed and runs install scripts.
+    ...selected.map((id) =>
+      `RUN cd /opt/agent-clis/${id} && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/${id}/node_modules/.bin/${AGENT_CLI_BINS[id]} /usr/local/bin/${AGENT_CLI_BINS[id]}`),
     "RUN install -d -o root -g root -m 0755 /home/user",
     "WORKDIR /home/user",
     "",
@@ -103,6 +112,11 @@ export async function writeTogetherImageContext(directory, agents) {
   }
   for (const file of ["package.json", "package-lock.json"])
     await copyFile(asset("agent-node-runtime", file), join(root, file));
+  for (const id of new Set(agents)) {
+    await mkdir(join(directory, "agent-clis", id), { recursive: true });
+    for (const file of ["package.json", "package-lock.json"])
+      await copyFile(join(AGENT_CLI_ROOT, id, file), join(directory, "agent-clis", id, file));
+  }
 }
 
 export async function setupTogetherSandbox(
@@ -140,7 +154,7 @@ export async function setupTogetherSandbox(
     if (ids.includes("dsh"))
       throw setupError(
         "setup.agent",
-        "DeepSeek Harness (dsh) is not in the Together sandbox image yet; run dsh Suites with the local runtime.",
+        "DeepSeek Harness (dsh) is unverified in the Together sandbox; run dsh Suites with the local runtime or the Kubernetes sandbox.",
       );
     const tasks = authored.defaults.taskIds.map(
       (id) => authored.value.definition.tasks[id],
