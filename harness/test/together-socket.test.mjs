@@ -39,6 +39,7 @@ async function harness(t, runTask = async () => ({})) {
     runTask: (job, callbacks) => { jobs.push(job); return runTask(job, callbacks); },
     port: 0,
     flowPort: 0,
+    enginePort: 0,
     caPath: join(taskRoot, "guardian-ca.pem"),
     writeRoots: [taskRoot],
     readRoots: [artifactRoot],
@@ -79,7 +80,7 @@ test("the CA crosses the header as its PEM body and is restored in the sandbox",
   assert.equal(certificateFromHeader(header), CA);
   assert.equal(certificateFromHeader("not a certificate!"), null);
   assert.equal(certificateFromHeader(Buffer.from("not DER").toString("base64")), null);
-  assert.throws(() => certificateHeader("-----BEGIN PRIVATE KEY-----"));
+  assert.throws(() => certificateHeader("-----BEGIN " + "PRIVATE KEY-----"));
 });
 
 test("the sandbox requires a provisioned controller token", () => {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { rootCertificates } from "node:tls";
 
@@ -20,7 +20,10 @@ import { createTogetherSocketProvider } from "../lib/execution-environments/toge
 const FAKE = join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs");
 const ROOT = "/data/sc-run/R";
 const LOOP_PINS = { root: ROOT, engineId: "e1" };
-const SETUP_PINS = { root: ROOT, task: "/rows/t/task.json", startRoot: "/rows/t", modelDir: "/models/m", runtime: "kubernetes" };
+const SETUP_PINS = {
+  root: ROOT, task: "/rows/t/task.json", startRoot: "/rows/t", modelDir: "/models/m", runtime: "kubernetes",
+  traces: "/rows/t/traces.jsonl", agentx: "/rows/t/client/venv/bin/agentx",
+};
 const EMPTY_SHA = createHash("sha256").digest("hex");
 
 function bridge(profile = "loop", options = {}, dependencies = {}) {
@@ -74,6 +77,8 @@ test("each profile allows only its own verbs and flags", () => {
     ["engine", "submit", "--back-to-back", "3"],
     ["engine", "submit", "--forward", "/etc/passwd"],
     ["engine", "submit", "--tier", "medium"],
+    ["engine", "submit", "--tier=medium"],
+    ["engine", "submit", "--forward=/etc/passwd"],
     ["engine", "submit", "--tier"],
     ["engine", "status", "--hold"],
     ["engine", "records", "--hold=1"],
@@ -83,7 +88,8 @@ test("each profile allows only its own verbs and flags", () => {
   assert.deepEqual(
     resolveEngineArgv(setup, ["lock", "--reproduce", "--repeats", "3", "--hours=2.5", "--depths", "4,8"]).argv,
     ["lock", "--task", SETUP_PINS.task, "--start-root", SETUP_PINS.startRoot, "--model-dir", SETUP_PINS.modelDir,
-      "--runtime", "kubernetes", "--reproduce", "--repeats", "3", "--hours", "2.5", "--depths", "4,8"],
+      "--runtime", "kubernetes", "--traces", SETUP_PINS.traces, "--agentx", SETUP_PINS.agentx,
+      "--reproduce", "--repeats", "3", "--hours", "2.5", "--depths", "4,8"],
   );
   assert.deepEqual(resolveEngineArgv(setup, ["check", "--lock", "/rows/t/lock.json"]).argv,
     ["check", "--lock", "/rows/t/lock.json", "--model-dir", SETUP_PINS.modelDir, "--runtime", "kubernetes"]);
@@ -92,9 +98,8 @@ test("each profile allows only its own verbs and flags", () => {
   for (const argv of [
     ["lock", "--hand-fix", "anything"],
     ["lock", "--inferencex", "/x"],
-    ["lock", "--agentx", "/x"],
-    ["lock", "--traces", "/x"],
     ["lock", "--steps"],
+    ["lock", "--model-file", "/rows/other/model.json"],
     ["lock", "--repeats", "-1"],
     ["lock", "--reproduce", "--reproduce"],
   ]) assert.equal(resolveEngineArgv(setup, argv).refused, "flag-not-allowed", argv.join(" "));
@@ -122,8 +127,12 @@ test("pinned flags are refused when the sandbox repeats or changes them, in eith
     ["lock", "--start-root=/rows/other"],
     ["lock", "--model-dir", "/models/other"],
     ["lock", "--runtime", "docker"],
-    ["check", "--lock", "/l", "--model-dir=/models/other"],
-    ["check", "--lock", "/l", "--runtime", "kubernetes", "--runtime", "kubernetes"],
+    ["lock", "--agentx", "/x"],
+    ["lock", "--traces=/x"],
+    ["check", "--lock", "/rows/other/lock.json"],
+    ["check", "--lock=/rows/t/../other/lock.json"],
+    ["check", "--model-dir=/models/other"],
+    ["check", "--runtime", "kubernetes", "--runtime", "kubernetes"],
   ]) assert.equal(resolveEngineArgv(setup, argv).refused, "pinned-flag", argv.join(" "));
 });
 
@@ -164,9 +173,9 @@ test("a call runs the command prefix with the pinned argv and no shell, and its 
   assert.ok(Date.parse(line.ended_at) >= Date.parse(line.started_at));
 
   // A shell would expand this; the argv reaches the command as given.
-  const check = bridge("setup");
-  const quoted = await collect(check, ["check", "--lock", "$(touch /tmp/hurdle-pwned);x"]);
-  assert.deepEqual(JSON.parse(quoted.stdout.toString("utf8")).argv.slice(0, 3), ["check", "--lock", "$(touch /tmp/hurdle-pwned);x"]);
+  const check = bridge("setup", { pins: { ...SETUP_PINS, startRoot: "$(touch /tmp/hurdle-pwned);x" } });
+  const quoted = await collect(check, ["check"]);
+  assert.deepEqual(JSON.parse(quoted.stdout.toString("utf8")).argv.slice(0, 3), ["check", "--lock", "$(touch /tmp/hurdle-pwned);x/lock.json"]);
 
   const failing = bridge("loop", { env: { FAKE_ENGINE_EXIT: "3" } });
   assert.equal((await collect(failing, ["engine", "status"])).exitCode, 3);
@@ -241,8 +250,28 @@ test("stdin is bounded, one call runs per verb, and status is rate limited", asy
   assert.equal(big.refused, "stdin-too-large");
   assert.equal(entries(engine)[0].stdin_bytes, 9);
 
-  const marker = join(await mkdtemp(join(tmpdir(), "hurdle-engine-")), "marker");
-  const busy = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang", FAKE_ENGINE_MARKER: marker } });
+  // The same bound on an engine stream: the shim's stdin past it is not
+  // passed on, and the call is refused.
+  const written = [];
+  const ended = new Promise((resolve) => {
+    const stream = new Duplex({
+      read() {},
+      write(chunk, encoding, done) { written.push(chunk); done(); },
+      final(done) { done(); resolve(); },
+    });
+    engine.handle(stream);
+    stream.push(`${JSON.stringify({ argv: ["engine", "submit", "--forward", "-"] })}\n`);
+    stream.push(Buffer.alloc(64, 1));
+    stream.push(null);
+  });
+  await ended;
+  const frames = Buffer.concat(written);
+  assert.equal(frames[0], 3);
+  assert.deepEqual(JSON.parse(frames.subarray(5, 5 + frames.readUInt32BE(1)).toString("utf8")),
+    { exit_code: null, refused: "stdin-too-large" });
+  assert.deepEqual([entries(engine)[1].refused, entries(engine)[1].stdin_bytes], ["stdin-too-large", 64]);
+
+  const busy = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang" } });
   const first = busy.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) });
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal((await busy.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) })).refused, "in-flight");
@@ -260,6 +289,35 @@ test("stdin is bounded, one call runs per verb, and status is rate limited", asy
   assert.equal((await collect(limited, ["engine", "status"])).refused, null);
 });
 
+test("every setup lock and check the bridge accepts carries what nexus_compiler's argparse needs", async () => {
+  // The fake exits 2, as nexus_compiler does, when --reproduce lacks
+  // --agentx or --model-dir, --measure lacks --model-dir, --traces or
+  // --depths, or check lacks --lock.
+  const engine = bridge("setup");
+  for (const argv of [
+    ["lock"],
+    ["lock", "--reproduce", "--repeats", "3", "--hours", "2"],
+    ["lock", "--measure", "--hours", "1", "--depths", "4,8"],
+    ["check", "--lock", `${SETUP_PINS.startRoot}/lock.json`],
+    ["check"],
+  ]) {
+    const result = await collect(engine, argv);
+    assert.deepEqual([result.exitCode, result.refused, result.stderr.toString("utf8")],
+      [0, null, "fake engine stderr\n"], argv.join(" "));
+  }
+});
+
+test("with a budget, a GPU lock step must name its --hours", async () => {
+  const engine = bridge("setup", { budgetHours: 3 });
+  for (const argv of [["lock", "--measure", "--depths", "4"], ["lock", "--reproduce"]])
+    assert.equal((await collect(engine, argv)).refused, "budget", argv.join(" "));
+  assert.equal(engine.remainingHours, 3);
+  // The CPU pass books no GPU time and needs none.
+  assert.equal((await collect(engine, ["lock"])).refused, null);
+  // Without a budget the runner books nothing, and --hours stays optional.
+  assert.equal((await collect(bridge("setup"), ["lock", "--reproduce"])).refused, null);
+});
+
 test("setup lock --hours must fit the remaining budget", async () => {
   const engine = bridge("setup", { budgetHours: 3 });
   assert.equal((await collect(engine, ["lock", "--measure", "--hours", "2"])).refused, null);
@@ -270,15 +328,47 @@ test("setup lock --hours must fit the remaining budget", async () => {
   assert.equal(engine.remainingHours, 0);
 });
 
+test("the call log is bounded: pre-verb refusals log a digest, words are cut, and the log is capped", async () => {
+  const logMaxBytes = 64 * 1024;
+  const engine = bridge("loop", { logMaxBytes });
+  const big = "x".repeat(60 * 1024);
+  const first = await collect(engine, ["engine", "up", big]);
+  assert.equal(first.refused, "verb-not-allowed");
+  const [line] = entries(engine);
+  // The Agent's words are not logged before the verb is known, only their shape.
+  assert.deepEqual(line.argv, []);
+  assert.equal(line.argv_words, 3);
+  const encoded = Buffer.from(JSON.stringify(["engine", "up", big]));
+  assert.equal(line.argv_bytes, encoded.length);
+  assert.equal(line.argv_sha256, createHash("sha256").update(encoded).digest("hex"));
+
+  // A known verb's refused argv is logged with each word cut short.
+  await collect(engine, ["engine", "submit", "--tier", big]);
+  const cut = entries(engine)[1];
+  assert.equal(cut.refused, "flag-not-allowed");
+  assert.ok(cut.argv[3].length < 1024);
+  assert.ok(big.startsWith(cut.argv[3].slice(0, 256)));
+
+  // The review's probe: many refused calls carrying a 60 KB word.
+  for (let index = 0; index < 2000; index += 1) await collect(engine, ["engine", "up", big]);
+  assert.ok(engine.log().length < logMaxBytes + 2048, `log is ${engine.log().length} bytes`);
+  const lines = entries(engine);
+  assert.equal(lines.filter(({ refused }) => refused === "log-capped").length, 1);
+  assert.equal(lines.at(-1).refused, "log-capped");
+  // Past the cap every call is refused as rate-limited and runs nothing.
+  assert.equal((await collect(engine, ["engine", "status"])).refused, "rate-limited");
+  assert.equal(entries(engine).length, lines.length);
+});
+
 test("closing the bridge sends SIGTERM to the call in flight", async () => {
-  const marker = join(await mkdtemp(join(tmpdir(), "hurdle-engine-")), "marker");
-  const engine = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang", FAKE_ENGINE_MARKER: marker } });
+  // The fake has no SIGTERM handler, so it dies by the signal: the line
+  // still carries an exit code, 128 + SIGTERM.
+  const engine = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang" } });
   let call;
   await new Promise((resolve) => {
     call = engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) }, { onStdout: resolve });
   });
   await engine.close();
-  assert.equal(await readFile(marker, "utf8"), "SIGTERM");
   assert.deepEqual(await call, { exitCode: 143, refused: null });
   assert.equal(entries(engine)[0].exit_code, 143);
   // A closed bridge runs nothing more.
@@ -348,8 +438,7 @@ test("without a bridge the shim's call is refused, and the socket closing stops 
   assert.equal(unbridged.code, 2);
   assert.match(unbridged.stderr, /closed before the call ended|unavailable/);
 
-  const marker = join(await mkdtemp(join(tmpdir(), "hurdle-engine-")), "marker");
-  const engine = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang", FAKE_ENGINE_MARKER: marker } });
+  const engine = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang" } });
   resource.attachEngine(engine);
   const out = [];
   const call = shim(enginePort, ["engine", "status"], "", out);
@@ -360,6 +449,5 @@ test("without a bridge the shim's call is refused, and the socket closing stops 
   assert.equal((await call).code, 2);
   for (let attempt = 0; attempt < 200 && !entries(engine).length; attempt += 1)
     await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(await readFile(marker, "utf8"), "SIGTERM");
   assert.equal(entries(engine)[0].exit_code, 143);
 });

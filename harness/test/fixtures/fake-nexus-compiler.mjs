@@ -1,7 +1,5 @@
 // A stand-in for `python3 -m nexus_compiler` on the controller host. It never
 // reaches a cluster: it answers each verb from its argv and FAKE_ENGINE_MODE.
-import { writeFileSync } from "node:fs";
-
 const argv = process.argv.slice(2);
 const mode = process.env.FAKE_ENGINE_MODE ?? "";
 
@@ -35,10 +33,8 @@ function tar(name, body) {
 }
 
 if (mode === "hang") {
-  process.on("SIGTERM", () => {
-    writeFileSync(process.env.FAKE_ENGINE_MARKER, "SIGTERM");
-    process.exit(143);
-  });
+  // No SIGTERM handler: like a real `kubectl exec`, the process dies by the
+  // signal itself.
   process.stdout.write("started\n");
   setInterval(() => {}, 1000);
 } else if (argv[1] === "records") {
@@ -53,6 +49,21 @@ if (mode === "hang") {
     else await readStdin();
   }
 } else {
+  // The requirements nexus_compiler/__main__.py's lock and check enforce,
+  // exiting 2 as argparse does, so an argv the bridge builds without them
+  // fails. Since nexus-compiler #357 the CPU pass needs no --inferencex: it
+  // reads the recipe placed under the start root.
+  const has = (name) => argv.includes(name);
+  const needs = argv[0] === "lock" ? [
+    ...(has("--measure") ? [["--model-dir", "--traces", "--depths"], "--measure needs --model-dir and --traces and --depths"] : []),
+    ...(has("--reproduce") ? [["--agentx", "--model-dir"], "--reproduce needs --agentx and --model-dir"] : []),
+    ["--task", "--start-root"], "lock needs --task and --start-root",
+  ] : argv[0] === "check" ? [["--lock", "--model-dir"], "check needs --lock and --model-dir"] : [];
+  for (let index = 0; index < needs.length; index += 2) {
+    if (needs[index].every(has)) continue;
+    process.stderr.write(`${needs[index + 1]}\n`);
+    process.exit(2);
+  }
   const stdin = await readStdin();
   process.stdout.write(`${JSON.stringify({ argv, stdin: stdin.toString("utf8"), secret: process.env.ENGINE_SECRET ?? null })}\n`);
   process.stderr.write("fake engine stderr\n");

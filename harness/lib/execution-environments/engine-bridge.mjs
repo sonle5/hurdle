@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants } from "node:os";
+import { posix } from "node:path";
 
 // The controller side of the sandbox's `nexus-compiler` shim. The Agent runs
 // the shim; its argv and stdin cross the socket on an engine stream and are
@@ -16,6 +18,9 @@ import { createHash } from "node:crypto";
 export const DEFAULT_STDIN_MAX_BYTES = 1024 * 1024;
 export const DEFAULT_OUTPUT_MAX_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_STATUS_MIN_INTERVAL_MS = 5_000;
+// The call log stays in the controller's memory until the run ends.
+export const DEFAULT_LOG_MAX_BYTES = 16 * 1024 * 1024;
+const LOG_MARKER_RESERVE_BYTES = 1024;
 const KILL_GRACE_MS = 5_000;
 const MAX_REQUEST_LINE_BYTES = 64 * 1024;
 
@@ -25,7 +30,6 @@ export const FRAME = Object.freeze({ stdout: 1, stderr: 2, exit: 3 });
 
 const value = (check) => ({ takes: true, check });
 const flag = { takes: false };
-const any = value((text) => !text.startsWith("-"));
 const positiveInteger = value((text) => /^[1-9][0-9]*$/.test(text));
 const positiveNumber = value((text) => /^[0-9]+(\.[0-9]+)?$/.test(text) && Number(text) > 0);
 
@@ -50,6 +54,12 @@ const VERBS = Object.freeze({
       "--start-root": { pin: "startRoot" },
       "--model-dir": { pin: "modelDir" },
       "--runtime": { pin: "runtime" },
+      // The CPU pass reads the model file on stdin; the recipe is the one
+      // placed under the start root (no --inferencex: the controller has no git).
+      "--model-file": value((text) => text === "-"),
+      "--n-max": positiveInteger,
+      "--traces": { pin: "traces" },
+      "--agentx": { pin: "agentx" },
       "--reproduce": flag,
       "--repeats": positiveInteger,
       "--measure": flag,
@@ -60,7 +70,7 @@ const VERBS = Object.freeze({
   check: {
     head: ["check"],
     flags: {
-      "--lock": any,
+      "--lock": { pin: "lock" },
       "--model-dir": { pin: "modelDir" },
       "--runtime": { pin: "runtime" },
     },
@@ -71,8 +81,13 @@ export const PROFILES = Object.freeze({
   loop: Object.freeze({ verbs: ["submit", "status", "records"], pins: ["root", "engineId"] }),
   setup: Object.freeze({
     verbs: ["lock", "check", "status", "records"],
-    pins: ["root", "task", "startRoot", "modelDir", "runtime"],
+    pins: ["root", "task", "startRoot", "modelDir", "runtime", "traces", "agentx"],
   }),
+});
+
+// Pins the bridge derives from the operator's: `check` reads the run's own lock.
+const DERIVED_PINS = Object.freeze({
+  setup: (pins) => ({ lock: posix.join(pins.startRoot, "lock.json") }),
 });
 
 function nonEmptyString(text) {
@@ -88,6 +103,7 @@ export function normalizeEngineBridgeConfig({
   stdinMaxBytes = DEFAULT_STDIN_MAX_BYTES,
   outputMaxBytes = DEFAULT_OUTPUT_MAX_BYTES,
   statusMinIntervalMs = DEFAULT_STATUS_MIN_INTERVAL_MS,
+  logMaxBytes = DEFAULT_LOG_MAX_BYTES,
   ...rest
 } = {}) {
   if (Object.keys(rest).length) throw new TypeError(`Unknown engine bridge setting: ${Object.keys(rest)[0]}`);
@@ -98,11 +114,12 @@ export function normalizeEngineBridgeConfig({
     if (!nonEmptyString(pins[name])) throw new TypeError(`Engine bridge ${profile} profile requires pin ${name}`);
   if (budgetHours !== null && !(Number.isFinite(budgetHours) && budgetHours >= 0))
     throw new TypeError("Engine bridge budgetHours must be a non-negative number");
-  for (const [name, bound] of Object.entries({ stdinMaxBytes, outputMaxBytes, statusMinIntervalMs }))
+  for (const [name, bound] of Object.entries({ stdinMaxBytes, outputMaxBytes, statusMinIntervalMs, logMaxBytes }))
     if (!Number.isSafeInteger(bound) || bound < 0) throw new TypeError(`Engine bridge ${name} must be a non-negative integer`);
   return Object.freeze({
-    profile, command: Object.freeze([...command]), env, pins: Object.freeze({ ...pins }),
-    budgetHours, stdinMaxBytes, outputMaxBytes, statusMinIntervalMs,
+    profile, command: Object.freeze([...command]), env,
+    pins: Object.freeze({ ...pins, ...DERIVED_PINS[profile]?.(pins) }),
+    budgetHours, stdinMaxBytes, outputMaxBytes, statusMinIntervalMs, logMaxBytes,
   });
 }
 
@@ -155,7 +172,11 @@ export function resolveEngineArgv(config, argv) {
     else if (name === "--hold") run.push(name);
     else if (given.has(name)) run.push(...(spec.takes ? [name, given.get(name)] : [name]));
   }
-  return { verb, argv: run, hours: given.has("--hours") ? Number(given.get("--hours")) : null };
+  return {
+    verb, argv: run,
+    hours: given.has("--hours") ? Number(given.get("--hours")) : null,
+    gpu: given.has("--measure") || given.has("--reproduce"),
+  };
 }
 
 // Follows a tar stream block by block and reports when its end-of-archive
@@ -199,6 +220,26 @@ function hex(hash) {
   return hash.digest("hex");
 }
 
+// A logged argv word is cut to this many characters, so no word the Agent
+// chose can make a line large.
+const LOGGED_WORD_MAX_CHARS = 512;
+
+function loggedWords(argv) {
+  if (!Array.isArray(argv) || !argv.every((word) => typeof word === "string")) return [];
+  return argv.map((word) => word.length > LOGGED_WORD_MAX_CHARS ? `${word.slice(0, LOGGED_WORD_MAX_CHARS)}…` : word);
+}
+
+// What a refusal before the verb is known logs of the Agent's argv: its word
+// count, the size of its JSON form and that form's sha256.
+function argvDigest(argv) {
+  const encoded = Buffer.from(JSON.stringify(Array.isArray(argv) ? argv : null));
+  return {
+    argv_words: Array.isArray(argv) ? argv.length : 0,
+    argv_bytes: encoded.length,
+    argv_sha256: hex(createHash("sha256").update(encoded)),
+  };
+}
+
 function frame(type, body) {
   const head = Buffer.allocUnsafe(5);
   head[0] = type;
@@ -223,6 +264,8 @@ function stopChild(child) {
 export function createEngineBridge(settings, { spawnProcess = spawn, now = () => new Date() } = {}) {
   const config = normalizeEngineBridgeConfig(settings);
   const lines = [];
+  let logBytes = 0;
+  let capped = false;
   const inFlight = new Set();
   const children = new Set();
   let lastStatusAt = null;
@@ -230,33 +273,52 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
   let closed = false;
 
   function append(entry) {
-    lines.push(`${JSON.stringify({ v: 1, seq: lines.length + 1, profile: config.profile, ...entry })}\n`);
+    const line = `${JSON.stringify({ v: 1, seq: lines.length + 1, profile: config.profile, ...entry })}\n`;
+    logBytes += Buffer.byteLength(line);
+    lines.push(line);
   }
+
+  // Whether a line of this entry still fits under the log cap, keeping room
+  // for the one `log-capped` marker. Calls already running when the cap is
+  // reached still log their lines.
+  const fits = (entry) => logBytes + Buffer.byteLength(JSON.stringify(entry)) + LOG_MARKER_RESERVE_BYTES <= config.logMaxBytes;
 
   // One call: `stdin` is its bytes, or null when the shim sent more than the
   // bound. `onStdout`/`onStderr` receive output as it arrives; one that
   // returns a promise holds the process's output until it settles. Resolves
   // with {exitCode, refused} once the call's line is logged.
   async function call({ argv, stdin, stdinBytes = stdin?.length ?? 0, stdinSha256 }, { onStdout = () => {}, onStderr = () => {}, signal } = {}) {
+    // Past the log cap nothing more runs or is logged; the marker said so.
+    if (capped) return { exitCode: null, refused: "rate-limited" };
     const startedAt = now().toISOString();
     const base = {
       stdin_bytes: stdinBytes,
       stdin_sha256: stdinSha256 ?? hex(createHash("sha256").update(stdin ?? Buffer.alloc(0))),
     };
+    const line = (verb, words, code) => ({
+      verb, argv: words, started_at: startedAt, ended_at: now().toISOString(),
+      exit_code: null, refused: code, ...base,
+      stdout_bytes: 0, stdout_sha256: hex(createHash("sha256")), stderr_bytes: 0, truncated: false,
+      // Before the verb is known the Agent's words are not logged, only their shape.
+      ...(verb === null ? argvDigest(argv) : {}),
+    });
+    const logCapped = () => {
+      capped = true;
+      append(line(null, [], "log-capped"));
+      return { exitCode: null, refused: "rate-limited" };
+    };
     // A refused call ran nothing; its line records the argv it would have run
-    // once that is known, otherwise the Agent's own argv.
+    // once that is known, otherwise only the shape of the Agent's own argv.
     const refuse = (code, verb, logged = argv) => {
-      const words = Array.isArray(logged) && logged.every((word) => typeof word === "string") ? logged : [];
-      append({
-        verb, argv: words, started_at: startedAt, ended_at: now().toISOString(),
-        exit_code: null, refused: code, ...base,
-        stdout_bytes: 0, stdout_sha256: hex(createHash("sha256")), stderr_bytes: 0, truncated: false,
-      });
+      const entry = line(verb, verb === null ? [] : loggedWords(logged), code);
+      if (!fits(entry)) return logCapped();
+      append(entry);
       return { exitCode: null, refused: code };
     };
     const resolved = resolveEngineArgv(config, argv);
     if (resolved.refused) return refuse(resolved.refused, resolved.verb);
     const { verb } = resolved;
+    if (!fits(line(verb, loggedWords(resolved.argv), null))) return logCapped();
     // The run is ending: nothing new starts.
     if (closed) return refuse("in-flight", verb, resolved.argv);
     if (stdin === null) return refuse("stdin-too-large", verb, resolved.argv);
@@ -264,7 +326,9 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
     const startedMs = Date.parse(startedAt);
     if (verb === "status" && lastStatusAt !== null && startedMs - lastStatusAt < config.statusMinIntervalMs)
       return refuse("rate-limited", verb, resolved.argv);
-    if (resolved.hours !== null && remainingHours !== null && resolved.hours > remainingHours)
+    // With a budget, a GPU session must name its hours: one without them
+    // would run unbudgeted on any runner that does not book.
+    if (remainingHours !== null && (resolved.hours === null ? resolved.gpu : resolved.hours > remainingHours))
       return refuse("budget", verb, resolved.argv);
     if (verb === "status") lastStatusAt = startedMs;
     // Hours are spent when the call starts: the GPU session is booked whether
@@ -295,7 +359,7 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
         if (!refused && tar && !tar.ended) refused = "unterminated-tar";
         const code = refused ? null : exitCode;
         append({
-          verb, argv, started_at: startedAt, ended_at: now().toISOString(),
+          verb, argv: loggedWords(argv), started_at: startedAt, ended_at: now().toISOString(),
           exit_code: code, refused, ...base,
           stdout_bytes: stdoutBytes, stdout_sha256: hex(stdoutHash), stderr_bytes: stderrBytes,
           truncated: refused === "output-cap",
@@ -337,7 +401,10 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
         if (kept.length < chunk.length) overCap();
       });
       child.once("error", () => finish(null));
-      child.once("close", (exitCode) => finish(exitCode));
+      // A process killed by a signal has no exit code; it is logged as the
+      // shell's 128 + signo, so only a refused call has `exit_code: null`.
+      child.once("close", (exitCode, signalName) =>
+        finish(exitCode ?? (signalName ? 128 + constants.signals[signalName] : null)));
     });
   }
 

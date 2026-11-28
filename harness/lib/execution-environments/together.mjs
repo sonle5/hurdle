@@ -537,7 +537,11 @@ export function createGuardedSandboxEnvironment({
               }
             }
           }
-          if (coordinatorFailure) throw coordinatorFailure;
+          if (coordinatorFailure) {
+            // The calls the Agent made before the failure are still evidence.
+            if (bridge && Object.isExtensible(coordinatorFailure)) coordinatorFailure.engineCalls = bridge.log();
+            throw coordinatorFailure;
+          }
           return deepFreeze({
             process,
             artifacts,

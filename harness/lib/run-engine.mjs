@@ -475,6 +475,9 @@ class ExpectedExecutionError extends Error {
     // Arbitrary Adapter or Environment error text can carry anything it had in
     // scope, so it stays scrubbed even though it would be more informative.
     this.reason = boundedFailureReason(reason?.operatorReason ?? null);
+    // The bridge's call log of an Environment that threw: calls made before
+    // the throw are still stored.
+    this.engineCalls = reason?.engineCalls ?? null;
   }
 }
 
@@ -1199,6 +1202,7 @@ async function runOne({
       evaluatorStatus: "blocked_by_evidence",
     });
     const evaluatorSourceEvidence = await captureEvaluatorSources();
+    const engineCalls = await persistEngineCalls(writer, id, error);
     const completed = deepFreeze({
       ...base,
       revision: 2,
@@ -1217,6 +1221,7 @@ async function runOne({
         structured: evaluatorSourceEvidence,
         artifacts: [],
         egress: [],
+        ...engineCalls,
       },
     });
     const stored = await writer.transition(1, completed);
