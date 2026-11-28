@@ -426,7 +426,9 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
         if (kept.length) hold(child.stderr, onStderr(kept));
         if (kept.length < chunk.length) overCap();
       });
-      child.once("error", spawnFailed);
+      // Only a process that never started has no pid. A started one can still
+      // report an error (a failed kill); it stays tracked until it closes.
+      child.on("error", () => { if (child.pid === undefined) spawnFailed(); });
       // A process killed by a signal has no exit code; it is logged as the
       // shell's 128 + signo, so only a refused call has `exit_code: null`.
       child.once("close", (exitCode, signalName) =>

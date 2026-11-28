@@ -396,14 +396,34 @@ function heldSpawn() {
   const spawnProcess = () => {
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
-      exitCode: null, signalCode: null, kill() {},
+      exitCode: null, signalCode: null, pid: 4242, kill() {},
     });
     children.push(child);
     return child;
   };
   const release = () => { for (const child of children.splice(0)) { child.exitCode = 0; child.emit("close", 0, null); } };
-  return { spawnProcess, release };
+  return { spawnProcess, release, children };
 }
+
+test("an error from a process that started keeps it tracked until it closes", async () => {
+  const held = heldSpawn();
+  const engine = bridge("loop", {}, { spawnProcess: held.spawnProcess });
+  const first = engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) });
+  await new Promise((resolve) => setImmediate(resolve));
+  const [child] = held.children;
+  let killed = 0;
+  child.kill = () => { killed += 1; };
+  child.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
+  // Still running: no line yet, and the verb's slot is still taken.
+  assert.equal(entries(engine).length, 0);
+  assert.equal((await collect(engine, ["engine", "status"])).refused, "in-flight");
+  const closing = engine.close();
+  assert.ok(killed > 0, "close() must stop a process that reported an error");
+  held.release();
+  await closing;
+  const { exitCode, refused } = await first;
+  assert.deepEqual([exitCode, refused], [0, null]);
+});
 
 test("the log cap is a hard bound: the lines of calls still running and the marker fit under it", async () => {
   const logMaxBytes = 16 * 1024;
