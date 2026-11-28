@@ -162,7 +162,11 @@ test("a model path that could leave the operator's prefix is refused before the 
   runAddon(t, String.raw`
 for index, path in enumerate(["/../admin", "/%2e%2e/admin", "/%2E%2e/admin", "/v1/./responses", "/v1/%2E/x",
         "/v1/x%2f..%2fadmin", "//evil.example/x", "/v1//responses", "/v1\\..\\admin", "/v1/%5c..%5cadmin",
-        "/v1/%5C", "/v1/%252e%252e/admin", "http://127.0.0.1:4100/admin", "*", "v1/responses"]):
+        "/v1/%5C", "/v1/%252e%252e/admin", "http://127.0.0.1:4100/admin", "*", "v1/responses",
+        # Dot segments that servlet path parameters, decoders that truncate or
+        # trim, or Unicode normalisers still turn into "..".
+        "/..;/admin", "/v1/..;/..;/admin", "/%2e%2e%3b/admin", "/..%00/admin", "/..%09/admin", "/.. /admin",
+        "/%c0%ae%c0%ae/admin", "/%EF%BC%8E%EF%BC%8E/admin", "/v1/responses;x", "/v1/%7f"]):
     value = flow("path-" + str(index), "api.openai.com", path=path)
     addon.requestheaders(value)
     assert value.response is not None and value.response.status_code == 403, path
@@ -172,6 +176,13 @@ for index, path in enumerate(["/../admin", "/%2e%2e/admin", "/%2E%2e/admin", "/v
 value = flow("query", "api.openai.com", path="/v1/messages?beta=true&x=a/../b")
 addon.requestheaders(value)
 assert value.response is None and value.request.path == "/codex/v1/messages?beta=true&x=a/../b", value.request.path
+# Real provider routes still pass.
+for index, path in enumerate(["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens",
+        "/v1/models/gpt-4.1-mini", "/v1/models/claude-3-5-sonnet@20240620", "/v1/responses/resp_123/cancel",
+        "/v1/responses/compact", "/api/event_logging/batch", "/v1/models/a%3Ab"]):
+    value = flow("route-" + str(index), "api.openai.com", path=path)
+    addon.requestheaders(value)
+    assert value.response is None and value.request.path == "/codex" + path, path
 `);
 });
 
@@ -240,6 +251,32 @@ later = flow("later", "api.openai.com")
 addon.requestheaders(later)
 assert later.response is None
 `, { TAE_EGRESS_TOKEN_CEILING: "1000000" });
+  // A POST outside the model API, such as Claude Code's telemetry, is not billed:
+  // recorded, not tripped. A free token count is exempt only by its exact path.
+  runAddon(t, String.raw`
+def answered(flow_id, path):
+    value = flow(flow_id, "api.anthropic.com", path=path)
+    addon.requestheaders(value)
+    assert value.response is None, path
+    respond(value, b'{}')
+for index, path in enumerate(["/api/event_logging/batch", "/v1/messages/count_tokens", "/v1/messages/count_tokens?beta=true"]):
+    answered("free-" + str(index), path)
+assert [row["kind"] for row in usage_lines()] == ["model-usage"] * 3, usage_lines()
+answered("named", "/v1/messages?beta=count_tokens")
+assert usage_lines()[-1]["kind"] == "model-ceiling" and usage_lines()[-1]["reason"] == "usage-missing"
+`, {
+    TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
+    TAE_EGRESS_TOKEN_CEILING: "1000000",
+  });
+  runAddon(t, String.raw`
+value = flow("counted-elsewhere", "api.anthropic.com", path="/v1/count_tokens_report")
+addon.requestheaders(value)
+respond(value, b'{}')
+assert usage_lines()[-1]["kind"] == "model-ceiling"
+`, {
+    TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
+    TAE_EGRESS_TOKEN_CEILING: "1000000",
+  });
 });
 
 test("an aborted model stream counts the usage already read", (t) => {
@@ -297,6 +334,29 @@ later = flow("later", "api.openai.com")
 addon.requestheaders(later)
 assert later.response.status_code == 429
 assert usage_lines()[1]["dropped"] == 3
+`, { TAE_EGRESS_TOKEN_CEILING: "1000" });
+  // Requests already in flight finish after the ceiling row was appended behind
+  // the marker; rewriting the marker with wider numbers keeps that row intact.
+  runAddon(t, String.raw`
+G = type(addon).__init__.__globals__
+flows = []
+for index in range(12):
+    value = flow("flight-" + str(index), "api.openai.com")
+    addon.requestheaders(value)
+    flows.append(value)
+def finish(value, tokens):
+    respond(value, json.dumps({"usage": {"input_tokens": tokens, "output_tokens": 0}}).encode())
+finish(flows[0], 10)
+addon.usage_bytes = G["MAX_USAGE_LOG_BYTES"] - G["USAGE_LOG_RESERVE"]
+finish(flows[1], 5)
+finish(flows[2], 2000)
+assert [row["kind"] for row in usage_lines()] == ["model-usage", "usage-log-truncated", "model-ceiling"]
+for value in flows[3:]:
+    finish(value, 100000)
+lines = usage_lines()
+assert [row["kind"] for row in lines] == ["model-usage", "usage-log-truncated", "model-ceiling"], lines
+assert lines[1]["dropped"] == 11 and lines[1]["run_tokens_total"] == 902015, lines
+assert lines[2]["run_tokens_total"] == 2015, lines
 `, { TAE_EGRESS_TOKEN_CEILING: "1000" });
 });
 

@@ -219,6 +219,9 @@ BLOCKED_REQUESTS = frozenset(_load_blocked_requests())
 
 # Plain origin-path segments; `.` and `..` would let the prefix name another path.
 _UPSTREAM_PREFIX = re.compile(r"(/(?!\.\.?(?:/|$))[A-Za-z0-9._~-]+)*")
+# A decoded model request path: segments of RFC 3986 pchar without `%` or `;`,
+# none `.` or `..`, and an optional trailing slash.
+_ORIGIN_PATH = re.compile(r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._~:@!$&'()*+,=-]+)+/?|/")
 
 
 def _load_upstreams() -> dict[str, tuple[str, str, int, str]]:
@@ -278,10 +281,15 @@ def _load_token_ceiling() -> int | None:
 UPSTREAMS = _load_upstreams()
 TOKEN_CEILING = _load_token_ceiling()
 # Never a default beside the journal: the Guardian's own directory is removed
-# with it, before the run's records are fetched.
+# with it, before the run's records are fetched. It is opened exclusively at
+# start, so a file that exists already refuses start: each run attempt, a
+# retry included, needs a fresh path.
 USAGE_LOG_PATH = os.environ.get("TAE_EGRESS_USAGE_LOG") or None
 if UPSTREAMS and USAGE_LOG_PATH is None:
     raise RuntimeError("model routes need TAE_EGRESS_USAGE_LOG")
+# POST paths on a model host that are not model calls and carry no usage, so
+# missing usage there does not trip the ceiling: Claude Code's telemetry.
+UNBILLED_MODEL_HOST_PATHS = frozenset({"/api/event_logging/batch"})
 MAX_USAGE_LOG_BYTES = 4 * 1024 * 1024
 # Kept free of model-usage rows, so the model-ceiling row and the single
 # usage-log-truncated row are always written.
@@ -546,16 +554,13 @@ class _ResponseScrubber:
 
 def _plain_origin_path(target: str) -> bool:
     """Whether a request target is an origin-form path an operator prefix can
-    be joined to: no dot segment, empty segment or backslash, raw or
-    percent-encoded, and nothing encoded twice. An upstream that normalises
-    such a path could otherwise serve a route outside the prefix."""
+    be joined to. An allowlist on the decoded path: every segment holds only
+    unreserved or sub-delimiter characters other than `;` (no path parameter,
+    control character, space, `%`, backslash or non-ASCII byte), no segment
+    is empty, `.` or `..`, and only the last may be empty. An upstream that
+    normalises a path could otherwise serve a route outside the prefix."""
     path = target.partition("?")[0]
-    if not path.startswith("/"):
-        return False
-    decoded = unquote(path)
-    if "%" in decoded or "\\" in decoded or "//" in decoded:
-        return False
-    return all(segment not in (".", "..") for segment in decoded.split("/"))
+    return _ORIGIN_PATH.fullmatch(unquote(path)) is not None
 
 
 def _token_count(value: object) -> int:
@@ -1222,13 +1227,17 @@ class GenericGuardian:
             "upstream": f"{scheme}://{address}:{port}",
         })
         # Fail closed: a request that may have been billed (one that is not a
-        # read or a free token count, answered 2xx or broken off) without its
-        # final usage read trips the ceiling as if it had reached it.
+        # read, a free token count or a known non-model POST, answered 2xx or
+        # broken off) without its final usage read trips the ceiling as if it
+        # had reached it, with reason "usage-missing". One stream broken off
+        # before its final usage event therefore ends the run's model access.
+        request_path = urlsplit(path).path
         unknown = (
             usage["usage_missing"]
             and (status_code is None or 200 <= status_code < 300)
             and flow.request.method.upper() not in ("GET", "HEAD", "OPTIONS")
-            and not urlsplit(path).path.endswith("/messages/count_tokens")
+            and not request_path.endswith("/messages/count_tokens")
+            and request_path not in UNBILLED_MODEL_HOST_PATHS
         )
         reached = TOKEN_CEILING is not None and self.run_tokens_total >= TOKEN_CEILING
         if TOKEN_CEILING is not None and not self.ceiling_reached and (reached or unknown):
