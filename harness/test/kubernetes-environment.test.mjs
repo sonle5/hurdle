@@ -332,6 +332,21 @@ test("a dropped port-forward is re-established and the run resumes", async (t) =
     ["environment.connection-resumed", "unknown"],
   ]);
   assert.match(resource.connectionIssues[2].message, /output the running step wrote/);
+
+  // Dropped while a step runs that is still running once the controller is
+  // back: the server reports it as running, so it stays pending and its reply
+  // arrives on the new connection.
+  release = undefined;
+  const survivor = resource.step({ kind: "wait" });
+  assert.equal(await until(() => typeof release === "function"), true);
+  cluster.dropPortForwards();
+  assert.equal(await until(() => resource.connectionIssues.length === 6), true);
+  release();
+  assert.deepEqual(await within(survivor), { waited: true });
+  assert.deepEqual(resource.connectionIssues.slice(4).map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "incomplete"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
   await pods.dispose(resource);
 });
 
