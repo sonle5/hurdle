@@ -48,6 +48,7 @@ async function fakeCluster(t, {
   let deletes = 0;
   let creates = 0;
   let refuseForwards = false;
+  let swallowed = null;
   const forwards = new Set();
   const hung = [];
   const authorized = (request) => request.headers.authorization === `Bearer ${API_TOKEN}`;
@@ -147,7 +148,10 @@ async function fakeCluster(t, {
       tcp.on("data", (data) => ws.send(Buffer.concat([Buffer.from([0]), data])));
       tcp.on("close", () => ws.close());
       tcp.on("error", () => ws.terminate());
-      ws.on("message", (data) => { if (data[0] === 0) tcp.write(data.subarray(1)); });
+      ws.on("message", (data) => {
+        if (swallowed) { swallowed.frames += 1; return; }
+        if (data[0] === 0) tcp.write(data.subarray(1));
+      });
       ws.on("close", () => tcp.destroy());
     });
   });
@@ -169,7 +173,10 @@ async function fakeCluster(t, {
     deletes: () => deletes,
     creates: () => creates,
     // As a port-forward drops when the API server restarts or the network blips.
-    dropPortForwards: () => { for (const ws of forwards) ws.terminate(); },
+    dropPortForwards: () => { swallowed = null; for (const ws of forwards) ws.terminate(); },
+    // As a connection that is already dead loses what the controller sends
+    // until the drop is noticed. Returns how many frames were lost so far.
+    swallowForwards: () => { swallowed = { frames: 0 }; return () => swallowed?.frames ?? 0; },
     refuseForwards: (value) => { refuseForwards = value; },
   };
 }
@@ -189,6 +196,12 @@ async function until(predicate) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   return predicate();
 }
+
+// A reply that never comes fails the test instead of hanging it.
+const within = (promise, ms = 5_000) => Promise.race([
+  promise,
+  new Promise((_resolve, reject) => setTimeout(() => reject(new Error(`no reply within ${ms} ms`)), ms).unref()),
+]);
 
 const acquireOptions = (cluster) => ({
   apiServer: cluster.apiServer,
@@ -296,21 +309,51 @@ test("a dropped port-forward is re-established and the run resumes", async (t) =
     ["environment.connection-resumed", "unknown"],
   ]);
 
-  // Dropped while a step runs: the step's reply arrives on the new connection,
-  // but what it wrote meanwhile is gone, so the drop makes the run incomplete.
+  // Dropped while a step runs, which finishes before the controller is back:
+  // the server holds the step's reply and sends it on the new connection, but
+  // what the step wrote meanwhile is gone, so the drop makes the run incomplete.
   const output = [];
   const step = resource.step({ kind: "wait" }, { onStdout: (text) => output.push(text) });
   assert.equal(await until(() => typeof release === "function"), true);
+  cluster.refuseForwards(true);
+  const forwards = cluster.portForwards();
   cluster.dropPortForwards();
-  assert.equal(await until(() => resource.connectionIssues.length === 4), true);
+  // Two refused attempts: the old connection is gone on both sides.
+  assert.equal(await until(() => cluster.portForwards() >= forwards + 2), true);
+  assert.equal(resource.connectionIssues.length, 3);
   release();
-  assert.deepEqual(await step, { waited: true });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  cluster.refuseForwards(false);
+  assert.deepEqual(await within(step), { waited: true });
+  assert.equal(resource.connectionIssues.length, 4);
   assert.deepEqual(output, []);
   assert.deepEqual(resource.connectionIssues.slice(2).map(({ code, effect }) => [code, effect]), [
     ["environment.connection-dropped", "incomplete"],
     ["environment.connection-resumed", "unknown"],
   ]);
   assert.match(resource.connectionIssues[2].message, /output the running step wrote/);
+  await pods.dispose(resource);
+});
+
+test("a step lost on the wire before the server took it fails once the connection is back", async (t) => {
+  const cluster = await fakeCluster(t);
+  const pods = provider(cluster);
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  const lost = cluster.swallowForwards();
+  const step = resource.step({ kind: "lost" });
+  step.catch(() => {});
+  assert.equal(await until(() => lost() > 0), true);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  cluster.dropPortForwards();
+  await assert.rejects(within(step), /connection dropped before the operation reached it/);
+  assert.equal(cluster.jobs.some((job) => job.kind === "lost"), false);
+  assert.deepEqual(resource.connectionIssues.map(({ code, effect }) => [code, effect]), [
+    ["environment.connection-dropped", "incomplete"],
+    ["environment.connection-resumed", "unknown"],
+  ]);
+  // The run goes on over the new connection.
+  assert.deepEqual(await resource.step({ kind: "noop" }), { ok: true });
   await pods.dispose(resource);
 });
 

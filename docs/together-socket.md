@@ -104,8 +104,11 @@ nexus-compiler platform change (R22), not a Hurdle one.
 for example when the API server restarts. The pod's server then waits for its
 controller to return, for six minutes. It admits only an upgrade that carries the
 same control token and the same Guardian CA. The controller keeps the token in
-memory, and neither the sandbox's processes nor the Agent's environment ever hold
-it. A second controller without the token still gets 401, and any upgrade while
+memory, and the Agent cannot read it: the server drops it from its environment
+before it starts anything, and the Agent runs as another, unprivileged user.
+The token is still in the root server's `/proc/<pid>/environ` and in the pod
+spec's `env`, where anyone who can read pods in the namespace sees it. A second
+controller without the token still gets 401, and any upgrade while
 a connection is attached gets 409. The controller retries with backoff for five
 minutes. After a drop, reads, writes and egress flows that were in flight fail.
 A running step continues: the server holds its reply and sends it on the next

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomBytes, X509Certificate } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -112,4 +113,35 @@ test("a sandbox the platform cannot reach again stops the run as the platform's 
   ]);
   assert.match(result.integrityIssues[0].message, /stopped by the platform, not by the Agent/);
   assert.equal(deriveRunTrust(result).status, "incomplete");
+});
+
+test("the sandbox server drops its token from its own environment, so no child it starts inherits it", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hurdle-server-env-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Loaded before the bin; once the bin is listening, reports what the server
+  // process and a child spawned with its environment hold, then exits.
+  const probe = join(root, "probe.mjs");
+  await writeFile(probe, `
+import { spawnSync } from "node:child_process";
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  if (String(chunk).startsWith("READY ")) {
+    const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String('HURDLE_SANDBOX_CONTROL_TOKEN' in process.env))"], { encoding: "utf8" });
+    process.stderr.write(JSON.stringify({ server: "HURDLE_SANDBOX_CONTROL_TOKEN" in process.env, child: child.stdout }) + "\\n");
+    process.exit(0);
+  }
+  return write(chunk, ...rest);
+};
+`);
+  const bin = new URL("../bin/hurdle-sandbox-server.mjs", import.meta.url).pathname;
+  const child = spawn(process.execPath, ["--import", probe, bin], {
+    env: { PATH: process.env.PATH, HURDLE_SANDBOX_CONTROL_TOKEN: controlToken },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  let stderr = "";
+  child.stderr.on("data", (data) => { stderr += data; });
+  const code = await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(JSON.parse(stderr.trim().split("\n").at(-1)), { server: false, child: "false" });
 });

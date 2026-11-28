@@ -9,6 +9,7 @@ import { deepFreeze, RunSelectionInputError } from "../run-model.mjs";
 import { RECONNECT_WINDOW_MS } from "./sandbox-server.mjs";
 import { MAX_FRAME_BYTES } from "./sandbox-socket-protocol.mjs";
 import { createGuardedSandboxEnvironment } from "./together.mjs";
+import { MAX_SANDBOX_LIFETIME_MS } from "./together-guardian.mjs";
 import {
   CONNECT_TIMEOUT_MS,
   certificateHeader,
@@ -30,7 +31,8 @@ import {
 // raising that is the cluster's change (a nexus-compiler platform PR), not
 // this file's.
 export const KUBERNETES_DEFAULT_LIFETIME_MS = 3_600_000;
-export const KUBERNETES_MAX_LIFETIME_MS = 93_600_000;
+// The Guardian's directory sweep is bounded by the same cap.
+export const KUBERNETES_MAX_LIFETIME_MS = MAX_SANDBOX_LIFETIME_MS;
 const SANDBOX_PORT = 18083;
 // The image lays out the harness as together-sandbox-setup.mjs writes it.
 const SERVER_COMMAND = Object.freeze(["node", "/opt/hurdle/harness/bin/hurdle-sandbox-server.mjs"]);

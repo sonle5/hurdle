@@ -94,12 +94,19 @@ async function waitForLocalPort(port, child, signal) {
 // leaving time to drain and seal its journal.
 const LIFETIME_GRACE_MS = 10 * 60_000;
 const DEFAULT_LIFETIME_MS = 60 * 60_000;
+// The longest sandbox lifetime any environment may select (Kubernetes' cap).
+export const MAX_SANDBOX_LIFETIME_MS = 26 * 60 * 60_000;
+// A Guardian stops by its lifetime plus the grace. The hour's margin covers
+// the controller's drain and seal after that stop, so no live run's
+// directory is ever this old.
+export const STALE_GUARDIAN_DIRECTORY_MS = MAX_SANDBOX_LIFETIME_MS + LIFETIME_GRACE_MS + 60 * 60_000;
 const GUARDIAN_DIRECTORY_PREFIX = "hurdle-guardian-";
 
-// A Guardian directory holds the per-run CA key. Ones this old belong to no
-// live Guardian, since each stops by its lifetime limit; remove them, for
-// example after the machine lost power mid-run.
-export async function sweepStaleGuardianDirectories(root = tmpdir(), { now = Date.now(), maxAgeMs = 26 * 60 * 60_000 } = {}) {
+// A Guardian directory holds the per-run CA key. Ones older than
+// STALE_GUARDIAN_DIRECTORY_MS belong to no live Guardian; remove them, for
+// example after the machine lost power mid-run. Appends to the journal do not
+// touch the directory's mtime, so its age counts from the Guardian's start.
+export async function sweepStaleGuardianDirectories(root = tmpdir(), { now = Date.now(), maxAgeMs = STALE_GUARDIAN_DIRECTORY_MS } = {}) {
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(GUARDIAN_DIRECTORY_PREFIX)) continue;

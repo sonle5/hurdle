@@ -87,6 +87,8 @@ export function createSandboxServer({
   let heartbeat = null;
   // Replies to ops that outlived a dropped connection, sent when the
   // controller reconnects. The bytes those ops streamed are lost with it.
+  // At most one done/error per op in flight at the drop: output goes to the
+  // op's yamux streams, never through send().
   const held = [];
 
   const send = (message) => {
@@ -207,6 +209,8 @@ export function createSandboxServer({
         claims.offer(stream);
       },
     });
+    // A half-open controller is ended by the yamux keepalive (30 s ping, 30 s
+    // timeout), which terminates this socket and frees `client`.
     heartbeat = setInterval(() => websocket.ping(), PING_INTERVAL_MS).unref();
     websocket.once("close", () => {
       clearInterval(heartbeat);
