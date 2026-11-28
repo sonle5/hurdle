@@ -121,8 +121,9 @@ them, and refuses a call that gives one another value or repeats it. `records`
 always runs with `--hold`, and its tar stream must end with its end-of-archive
 marker. Stdin is at most 1 MiB, one call per verb runs at a time, `status` is
 rate limited, `records` output is capped (256 MiB by default), and setup's
-`lock --hours` must fit the remaining budget. Every call, refusals included, is
-a line of the run's `engine-calls` evidence (`engine-calls.jsonl`). A call still
+`lock --hours` must be at least 1 and fit the remaining budget. Every call, refusals included, is
+a line of the run's `engine-calls` evidence (`engine-calls.jsonl`), at most 16 MiB; a
+command that cannot be started is refused as `spawn-failed`. A call still
 running when the run ends or the stream closes is sent SIGTERM.
 
 **Ending.** Closing the socket from either side terminates the sandbox. Hurdle

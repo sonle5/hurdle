@@ -178,6 +178,32 @@ test("an engine bridge serves the Agent's calls during the run and its log is re
   // The bridge is closed before the sandbox is disposed.
   assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).refused, "in-flight");
 });
+test("a coordinator failure carries the engine calls made before it", async () => {
+  let engine = null;
+  const defect = new Error("coordinator defect");
+  const f = fixture({
+    engineBridge: {
+      profile: "loop",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH },
+      pins: { root: "/runs/r1", engineId: "e1" },
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run() {
+      await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) });
+      // An error the coordinator cannot even classify escapes as a defect.
+      throw { get name() { throw defect; } };
+    },
+  });
+  await assert.rejects(f.environment.execute(envelope()), (error) => {
+    assert.equal(error, defect);
+    const lines = error.engineCalls.toString("utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(lines.map(({ verb, exit_code }) => [verb, exit_code]), [["status", 0]]);
+    return true;
+  });
+});
 test("Together rejects invalid credential scopes before allocation", async () => {
   const f = fixture();
   for (const input of [

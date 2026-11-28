@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -182,6 +183,17 @@ test("a call runs the command prefix with the pinned argv and no shell, and its 
   assert.equal(entries(failing)[0].exit_code, 3);
 });
 
+test("a command that cannot be started is refused as spawn-failed, not logged as null/null", async () => {
+  const missing = createEngineBridge({ profile: "loop", command: ["/nonexistent/nexus-compiler"], pins: LOOP_PINS });
+  const thrown = bridge("loop", {}, { spawnProcess: () => { throw new Error("spawn EAGAIN"); } });
+  for (const engine of [missing, thrown]) {
+    assert.deepEqual(await collect(engine, ["engine", "status"]).then(({ exitCode, refused }) => [exitCode, refused]),
+      [null, "spawn-failed"]);
+    const [line] = entries(engine);
+    assert.deepEqual([line.verb, line.exit_code, line.refused], ["status", null, "spawn-failed"]);
+  }
+});
+
 test("refusals are logged with a null exit code and run nothing", async () => {
   let spawned = 0;
   const engine = bridge("loop", {}, { spawnProcess: () => { spawned += 1; throw new Error("must not run"); } });
@@ -318,6 +330,24 @@ test("with a budget, a GPU lock step must name its --hours", async () => {
   assert.equal((await collect(bridge("setup"), ["lock", "--reproduce"])).refused, null);
 });
 
+test("a GPU lock step's --hours is at least one hour, with or without a budget", async () => {
+  for (const budgetHours of [3, null]) {
+    let spawned = 0;
+    const engine = bridge("setup", { budgetHours }, { spawnProcess: () => { spawned += 1; throw new Error("must not run"); } });
+    for (const hours of ["0", "0.0", "0.0001", "0.9999", "-1", "-0.5", "9".repeat(400)]) {
+      for (const step of [["--measure", "--depths", "4"], ["--reproduce"]]) {
+        const argv = ["lock", ...step, "--hours", hours];
+        assert.equal((await collect(engine, argv)).refused, "budget", `${argv.join(" ")} (budget ${budgetHours})`);
+      }
+    }
+    assert.equal(spawned, 0);
+    assert.equal(engine.remainingHours, budgetHours);
+  }
+  const engine = bridge("setup", { budgetHours: 3 });
+  assert.equal((await collect(engine, ["lock", "--reproduce", "--hours", "1"])).refused, null);
+  assert.equal(engine.remainingHours, 2);
+});
+
 test("setup lock --hours must fit the remaining budget", async () => {
   const engine = bridge("setup", { budgetHours: 3 });
   assert.equal((await collect(engine, ["lock", "--measure", "--hours", "2"])).refused, null);
@@ -351,13 +381,62 @@ test("the call log is bounded: pre-verb refusals log a digest, words are cut, an
 
   // The review's probe: many refused calls carrying a 60 KB word.
   for (let index = 0; index < 2000; index += 1) await collect(engine, ["engine", "up", big]);
-  assert.ok(engine.log().length < logMaxBytes + 2048, `log is ${engine.log().length} bytes`);
+  assert.ok(engine.log().length <= logMaxBytes, `log is ${engine.log().length} bytes`);
   const lines = entries(engine);
   assert.equal(lines.filter(({ refused }) => refused === "log-capped").length, 1);
   assert.equal(lines.at(-1).refused, "log-capped");
   // Past the cap every call is refused as rate-limited and runs nothing.
   assert.equal((await collect(engine, ["engine", "status"])).refused, "rate-limited");
   assert.equal(entries(engine).length, lines.length);
+});
+
+// A child the test ends by hand, so calls can be held running at once.
+function heldSpawn() {
+  const children = [];
+  const spawnProcess = () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null, signalCode: null, kill() {},
+    });
+    children.push(child);
+    return child;
+  };
+  const release = () => { for (const child of children.splice(0)) { child.exitCode = 0; child.emit("close", 0, null); } };
+  return { spawnProcess, release };
+}
+
+test("the log cap is a hard bound: the lines of calls still running and the marker fit under it", async () => {
+  const logMaxBytes = 16 * 1024;
+  // The longest lines a setup call can log: each word at the 512-character cut.
+  const running = [
+    ["lock", "--depths", `${"4,".repeat(255)}4`, "--repeats", "9".repeat(500), "--n-max", "9".repeat(500)],
+    ["check"], ["engine", "status"], ["engine", "records"],
+  ];
+  // Each start leaves a different amount of room before the calls begin.
+  for (let room = 2500; room < 6000; room += 61) {
+    const held = heldSpawn();
+    const engine = bridge("setup", { logMaxBytes }, { spawnProcess: held.spawnProcess });
+    for (let index = 0; index < 200 && logMaxBytes - engine.log().length > room; index += 1) await collect(engine, ["nope"]);
+    const calls = running.map((argv) => engine.call({ argv, stdin: Buffer.alloc(0) }));
+    await new Promise((resolve) => setImmediate(resolve));
+    held.release();
+    await Promise.all(calls);
+    for (let index = 0; index < 100 && !entries(engine).some(({ refused }) => refused === "log-capped"); index += 1)
+      await collect(engine, ["nope"]);
+    assert.ok(engine.log().length <= logMaxBytes, `room ${room}: log is ${engine.log().length} bytes`);
+    assert.equal(entries(engine).filter(({ refused }) => refused === "log-capped").length, 1);
+  }
+});
+
+test("a call whose line would not fit under the log cap does not run", async () => {
+  const logMaxBytes = 8 * 1024;
+  let spawned = 0;
+  const engine = bridge("loop", { logMaxBytes }, { spawnProcess: () => { spawned += 1; throw new Error("must not run"); } });
+  // Room for a short refusal line and the marker, not for a running call's line.
+  for (let index = 0; index < 200 && logMaxBytes - engine.log().length > 1024 + 700; index += 1) await collect(engine, ["nope"]);
+  assert.equal((await collect(engine, ["engine", "status"])).refused, "rate-limited");
+  assert.equal(spawned, 0);
+  assert.equal(entries(engine).at(-1).refused, "log-capped");
 });
 
 test("closing the bridge sends SIGTERM to the call in flight", async () => {
