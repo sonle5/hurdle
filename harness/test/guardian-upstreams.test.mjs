@@ -166,7 +166,11 @@ for index, path in enumerate(["/../admin", "/%2e%2e/admin", "/%2E%2e/admin", "/v
         # Dot segments that servlet path parameters, decoders that truncate or
         # trim, or Unicode normalisers still turn into "..".
         "/..;/admin", "/v1/..;/..;/admin", "/%2e%2e%3b/admin", "/..%00/admin", "/..%09/admin", "/.. /admin",
-        "/%c0%ae%c0%ae/admin", "/%EF%BC%8E%EF%BC%8E/admin", "/v1/responses;x", "/v1/%7f"]):
+        "/%c0%ae%c0%ae/admin", "/%EF%BC%8E%EF%BC%8E/admin", "/v1/responses;x", "/v1/%7f",
+        # A final dot segment: "/.." joined to "/codex" is "/codex/..", which is "/".
+        "/..", "/.", "/../", "/v1/..", "/v1/.",
+        # Non-ASCII letters, which Unicode-aware classes or NFKC folding accept.
+        "/v1/%C3%A9", "/v1/é", "/v1/%D0%B0", "/v1/а", "/v1/%EF%BC%A1"]):
     value = flow("path-" + str(index), "api.openai.com", path=path)
     addon.requestheaders(value)
     assert value.response is not None and value.response.status_code == 403, path
@@ -179,7 +183,7 @@ assert value.response is None and value.request.path == "/codex/v1/messages?beta
 # Real provider routes still pass.
 for index, path in enumerate(["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens",
         "/v1/models/gpt-4.1-mini", "/v1/models/claude-3-5-sonnet@20240620", "/v1/responses/resp_123/cancel",
-        "/v1/responses/compact", "/api/event_logging/batch", "/v1/models/a%3Ab"]):
+        "/v1/responses/compact", "/api/event_logging/batch", "/v1/models/a%3Ab", "/v1/models/"]):
     value = flow("route-" + str(index), "api.openai.com", path=path)
     addon.requestheaders(value)
     assert value.response is None and value.request.path == "/codex" + path, path
@@ -268,15 +272,20 @@ assert usage_lines()[-1]["kind"] == "model-ceiling" and usage_lines()[-1]["reaso
     TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
     TAE_EGRESS_TOKEN_CEILING: "1000000",
   });
-  runAddon(t, String.raw`
-value = flow("counted-elsewhere", "api.anthropic.com", path="/v1/count_tokens_report")
+  // Both exemptions are exact: anything wider may be billed, so it trips.
+  for (const path of ["/v1/count_tokens_report", "/v1/responses/count_tokens", "/v1/batch", "/api/other",
+    "/api/event_logging/batchx", "/api/event_logging/batch/x", "/v1/messages?x=/api/event_logging/batch"]) {
+    runAddon(t, String.raw`
+value = flow("counted-elsewhere", "api.anthropic.com", path=${JSON.stringify(path)})
 addon.requestheaders(value)
+assert value.response is None
 respond(value, b'{}')
-assert usage_lines()[-1]["kind"] == "model-ceiling"
+assert usage_lines()[-1]["kind"] == "model-ceiling", usage_lines()
 `, {
-    TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
-    TAE_EGRESS_TOKEN_CEILING: "1000000",
-  });
+      TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
+      TAE_EGRESS_TOKEN_CEILING: "1000000",
+    });
+  }
 });
 
 test("an aborted model stream counts the usage already read", (t) => {
