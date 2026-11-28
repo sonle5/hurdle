@@ -16,6 +16,8 @@ const SIDECAR = `
 const fs = require("node:fs"), readline = require("node:readline");
 const log = (line) => fs.appendFileSync(process.env.FAKE_SIDECAR_LOG, line + "\\n");
 log(JSON.stringify({ argv: process.argv.slice(2), telemetry: process.env.NEXUS_COMPOSER_TELEMETRY_CONSENT ?? null, composerHome: process.env.NEXUS_COMPOSER_HOME }));
+// xvfb-run and dbus may print plain lines; the launcher skips them.
+process.stdout.write("dbus-daemon: not a frame\\n");
 process.stdout.write(JSON.stringify({ type: "starting" }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   log(line);
@@ -61,11 +63,13 @@ function fakes(dirs) {
     async fetch(url, init) {
       const command = new URL(url).pathname.replace("/v1/invoke/", "");
       invoked.push({ url, command, authorization: init.headers.authorization, body: JSON.parse(init.body) });
+      // Composer's CodexRoutingStatus at aff8e050: One Nexus is the active
+      // provider once enabled, and stays active after a create.
       const ok = {
-        set_one_nexus_without_chatgpt_sign_in: { oneNexusWithoutChatgptSignIn: true },
-        create_codex_gateway_provider: { activeProviderId: null, availableGatewayProviderIds: ["old", "provider-1"] },
-        select_codex_gateway_provider: {},
-        start_proxy_server: { port: 15721 },
+        set_one_nexus_without_chatgpt_sign_in: { oneNexusWithoutChatgptSignIn: true, activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus"] },
+        create_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] },
+        select_codex_gateway_provider: { activeProviderId: "hurdle-1", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] },
+        start_proxy_server: { address: "127.0.0.1", port: 15721, startedAt: "2026-11-29T00:00:00Z" },
       }[command];
       return new Response(JSON.stringify(ok ? { ok } : { error: "unknown" }), { status: ok ? 200 : 404 });
     },
@@ -141,7 +145,7 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
     apiKey: "sk-provider-key",
     models: [{ exposedModel: "gpt-5", upstreamModel: "upstream-gpt-5" }],
   } });
-  assert.deepEqual(fake.invoked[2].body, { providerId: "provider-1" });
+  assert.deepEqual(fake.invoked[2].body, { providerId: "hurdle-1" }, "the new provider, not One Nexus");
 
   // 7-8: the token is handed off owner-only; the ready record holds no secret.
   const handoffPath = join(dirs.handoffDir, "handoff.json");
@@ -156,6 +160,30 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
   await launcher;
   const after = (await readFile(dirs.sidecarLog, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(after.at(-1), { type: "shutdown" });
+  assert.equal(existsSync(join(dirs.recordDir, "exited.json")), false, "a requested stop is not a Composer failure");
+});
+
+test("a sidecar that dies after ready leaves an exit record and withdraws the handoff", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  let child;
+  const spawnProcess = fake.spawnProcess;
+  fake.spawnProcess = (...args) => (child = spawnProcess(...args));
+  const launcher = runComposerLauncher(launcherInput(dirs, fake));
+  await waitFor(join(dirs.recordDir, "ready.json"));
+  child.kill("SIGKILL");
+  await assert.rejects(launcher, /the Composer sidecar exited/);
+  assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
+  const exited = JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8"));
+  assert.match(exited.reason, /the Composer sidecar exited/);
+});
+
+test("a sidecar that never sends a frame fails within the start deadline", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  fake.spawnProcess = (command, args, options) => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
+  await assert.rejects(runComposerLauncher({ ...launcherInput(dirs, fake), startTimeoutMs: 200, shutdownGraceMs: 50 }), /did not start within/);
+  assert.ok(existsSync(join(dirs.recordDir, "exited.json")));
 });
 
 test("a failed gateway command stops the launcher without a handoff or a secret in the error", async (t) => {
@@ -173,6 +201,28 @@ test("a failed gateway command stops the launcher without a handoff or a secret 
   assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
   assert.equal(existsSync(join(dirs.recordDir, "ready.json")), false);
 });
+
+for (const [name, override, message] of [
+  ["a create that adds no provider", { create_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus"] } }, /created no gateway provider/],
+  ["a select that leaves another provider active", { select_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] } }, /did not select/],
+  ["a proxy without a port", { start_proxy_server: { address: "127.0.0.1" } }, /proxy address/],
+  ["a proxy on a non-IP address", { start_proxy_server: { address: "localhost", port: 15721 } }, /proxy address/],
+]) {
+  test(`${name} stops the launcher before any handoff`, async (t) => {
+    const dirs = await pod(t);
+    const fake = fakes(dirs);
+    const fetch = fake.fetch;
+    fake.fetch = async (url, init) => {
+      const command = new URL(url).pathname.replace("/v1/invoke/", "");
+      if (!Object.hasOwn(override, command)) return fetch(url, init);
+      await fetch(url, init);
+      return new Response(JSON.stringify({ ok: override[command] }), { status: 200 });
+    };
+    await assert.rejects(runComposerLauncher(launcherInput(dirs, fake)), message);
+    assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
+    assert.equal(existsSync(join(dirs.recordDir, "ready.json")), false);
+  });
+}
 
 test("the gateway token must be a Composer gateway token", async (t) => {
   const dirs = await pod(t);

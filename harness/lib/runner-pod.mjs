@@ -5,6 +5,7 @@ import { rename, writeFile } from "node:fs/promises";
 
 const USER = "hurdle-runner";
 const ALPHA = "onenexus-alpha";
+const SERVED = "mem1";
 const ALPHA_CHIPS = new Set(["mi350x"]);
 
 function requiredString(value, name) {
@@ -45,14 +46,16 @@ export async function writeRunnerKubeconfig(file, cluster) {
   await rename(temporary, file);
 }
 
-// The runner serves mem1 only. onenexus-alpha rows (chip mi350x) stop before
-// any sandbox or engine starts.
-export function assertRunnerCluster({ chip, cluster } = {}) {
-  const alpha = cluster === ALPHA || (typeof chip === "string" && ALPHA_CHIPS.has(chip.toLowerCase()));
-  if (alpha) {
-    throw Object.assign(
-      new Error(`the runner pod does not serve ${ALPHA}; run ${chip ?? "this"} row from a host with ${ALPHA} access`),
-      { code: "environment.platform-stopped" },
-    );
+// The runner serves mem1 only, and fails closed: a row is run only when both
+// it and the run config name mem1. onenexus-alpha rows (chip mi350x) and any
+// other row stop before any sandbox or engine starts.
+export function assertRunnerCluster(row, clusterName) {
+  const { chip, cluster } = row ?? {};
+  const stop = (message) => Object.assign(new Error(message), { code: "environment.platform-stopped" });
+  if (cluster === ALPHA || (typeof chip === "string" && ALPHA_CHIPS.has(chip.toLowerCase()))) {
+    throw stop(`the runner pod does not serve ${ALPHA}; run ${chip ?? "this"} row from a host with ${ALPHA} access`);
+  }
+  if (cluster !== SERVED || clusterName !== SERVED) {
+    throw stop(`the runner pod serves ${SERVED} only; the row names ${cluster ?? "no cluster"} and the run config ${clusterName ?? "none"}`);
   }
 }

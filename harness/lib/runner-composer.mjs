@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -17,7 +18,6 @@ const execFileAsync = promisify(execFile);
 const KEYRING_UNLOCK = 'eval "$(head -c 24 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets)"';
 const GATEWAY_TOKEN = /^ccs-[A-Za-z0-9_-]{32}$/;
 const DATABASE = "nexus-composer.db";
-const DEFAULT_PROXY_ADDRESS = "127.0.0.1";
 
 async function writeAtomic(file, value) {
   const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
@@ -46,80 +46,122 @@ export async function readGatewayToken(home, { sqlite3 = "sqlite3" } = {}) {
   return stdout.trim() || null;
 }
 
+// Frames are JSON lines; dbus-run-session and xvfb-run may print plain lines
+// on the same stdout, which are skipped.
 function frameReader(stdout) {
   const lines = createInterface({ input: stdout })[Symbol.asyncIterator]();
   return async () => {
-    const { value, done } = await lines.next();
-    if (done) throw new Error("the Composer sidecar closed its output");
-    return JSON.parse(value);
+    for (;;) {
+      const { value, done } = await lines.next();
+      if (done) throw new Error("the Composer sidecar closed its output");
+      try {
+        const frame = JSON.parse(value);
+        if (typeof frame?.type === "string") return frame;
+      } catch {
+        // Not a frame.
+      }
+    }
   };
 }
 
+function validProxy(proxy) {
+  return isIP(proxy?.address ?? "") !== 0 && Number.isSafeInteger(proxy?.port) && proxy.port >= 1 && proxy.port <= 65535;
+}
+
 // Runs for the container's life: resolves once `signal` aborts and the sidecar
-// has shut down, and rejects when any start step fails.
+// has shut down, and rejects when any start step fails or the sidecar exits.
+// Every failure withdraws the handoff and writes `exited.json` (no secret), so
+// the Guardian stops routing to Composer and the controller stops the run as
+// a platform stop.
 export async function runComposerLauncher({
   binary, home, keyFile, endpoint, models, handoffDir, recordDir,
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
+  startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000,
 }) {
   const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
-  // The binary is a positional parameter, never part of the script text.
+  // The binary is a positional parameter, never part of the script text. Its
+  // own process group, so a stop reaches the sidecar and not only the wrapper.
   const sidecar = spawnProcess("dbus-run-session", [
     "--", "bash", "-c", `${KEYRING_UNLOCK}; exec xvfb-run -a "$1" --sidecar`, "nexus-composer", binary,
-  ], { stdio: ["pipe", "pipe", "inherit"], env: sidecarEnv });
+  ], { stdio: ["pipe", "pipe", "inherit"], env: sidecarEnv, detached: true });
   sidecar.once("error", () => {});
   sidecar.stdin.on("error", () => {});
   const exited = new Promise((resolve) => sidecar.once("exit", resolve));
+  const sidecarExited = exited.then(() => { throw new Error("the Composer sidecar exited"); });
+  sidecarExited.catch(() => {});
+  const aborted = new Promise((resolve, reject) => {
+    const abort = () => reject(Object.assign(new Error("cancelled"), { name: "AbortError" }));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  });
+  aborted.catch(() => {});
   const send = (frame) => sidecar.stdin.write(`${JSON.stringify(frame)}\n`);
+  const handoffPath = join(handoffDir, "handoff.json");
+  let deadline;
+  const started = new Promise((resolve, reject) => {
+    deadline = setTimeout(() => reject(new Error(`the Composer sidecar did not start within ${Math.round(startTimeoutMs / 1000)}s`)), startTimeoutMs);
+  });
+  started.catch(() => {});
+  // Each start step races the deadline, the stop signal and the sidecar's exit.
+  const step = (promise) => Promise.race([promise, started, aborted, sidecarExited]);
   try {
     const nextFrame = frameReader(sidecar.stdout);
-    const starting = await nextFrame();
+    const starting = await step(nextFrame());
     if (starting.type !== "starting") throw new Error(`the Composer sidecar sent ${starting.type} before starting`);
     const secret = randomBytes(32).toString("base64url");
     send({ type: "auth", secret });
-    let ready = await nextFrame();
-    while (ready.type !== "ready") ready = await nextFrame();
+    let ready = await step(nextFrame());
+    while (ready.type !== "ready") ready = await step(nextFrame());
 
     const invoke = async (command, body = {}) => {
-      const response = await fetch(`${ready.url}/v1/invoke/${command}`, {
+      const response = await step(fetch(`${ready.url}/v1/invoke/${command}`, {
         method: "POST",
         headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
         body: JSON.stringify(body),
         signal,
-      });
+      }));
       if (response.status !== 200) throw new Error(`Composer ${command} failed: ${response.status}`);
       return (await response.json()).ok;
     };
-    await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
+    const before = await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
     const apiKey = (await readFile(keyFile, "utf8")).trim();
     const created = await invoke("create_codex_gateway_provider", {
       input: { displayName: "Hurdle runner", endpoint, apiKey, models },
     });
-    const providerId = created?.activeProviderId || created?.availableGatewayProviderIds?.at(-1);
-    if (typeof providerId !== "string") throw new Error("Composer created no gateway provider");
-    await invoke("select_codex_gateway_provider", { providerId });
+    // One Nexus stays the active provider after a create, so the new provider
+    // is the one id the create added.
+    const known = new Set(before?.availableGatewayProviderIds ?? []);
+    const added = (created?.availableGatewayProviderIds ?? []).filter((id) => typeof id === "string" && !known.has(id));
+    if (added.length !== 1) throw new Error("Composer created no gateway provider");
+    const [providerId] = added;
+    const selected = await invoke("select_codex_gateway_provider", { providerId });
+    if (selected?.activeProviderId !== providerId) throw new Error("Composer did not select the Hurdle gateway provider");
     const proxy = await invoke("start_proxy_server");
+    if (!validProxy(proxy)) throw new Error("Composer's proxy address is invalid");
 
-    const token = await readToken(home);
+    const token = await step(readToken(home));
     if (typeof token !== "string" || !GATEWAY_TOKEN.test(token)) throw new Error("Composer has no gateway token");
-    await writeAtomic(join(handoffDir, "handoff.json"), {
-      token,
-      proxy: { address: proxy?.address ?? DEFAULT_PROXY_ADDRESS, port: proxy?.port },
-    });
+    clearTimeout(deadline);
+    await writeAtomic(handoffPath, { token, proxy: { address: proxy.address, port: proxy.port } });
     await writeAtomic(join(recordDir, "ready.json"), {
       version: ready.version, schemaVersion: ready.schemaVersion, bridgeProtocol: ready.bridgeProtocol,
     });
 
-    if (!signal?.aborted) {
-      await Promise.race([
-        exited.then(() => { throw new Error("the Composer sidecar exited"); }),
-        new Promise((resolve) => signal?.addEventListener("abort", resolve, { once: true })),
-      ]);
+    await Promise.race([sidecarExited, aborted.catch(() => {})]);
+  } catch (error) {
+    if (error?.name !== "AbortError" && !signal?.aborted) {
+      await rm(handoffPath, { force: true }).catch(() => {});
+      await writeAtomic(join(recordDir, "exited.json"), { reason: error.message }).catch(() => {});
     }
+    if (error?.name !== "AbortError") throw error;
   } finally {
+    clearTimeout(deadline);
     if (sidecar.exitCode === null && sidecar.signalCode === null) {
       send({ type: "shutdown" });
-      const timer = setTimeout(() => sidecar.kill("SIGTERM"), 10_000);
+      const timer = setTimeout(() => {
+        try { process.kill(-sidecar.pid, "SIGTERM"); } catch { sidecar.kill("SIGTERM"); }
+      }, shutdownGraceMs);
       await exited;
       clearTimeout(timer);
     }

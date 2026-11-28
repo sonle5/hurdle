@@ -51,13 +51,28 @@ test("the runner kubeconfig is written owner-only", async () => {
 });
 
 test("onenexus-alpha rows are refused with a platform stop naming the cluster", () => {
-  for (const row of [{ chip: "mi350x" }, { chip: "MI350X" }, { cluster: "onenexus-alpha", chip: "mi300x" }]) {
-    assert.throws(() => assertRunnerCluster(row), (error) => {
+  for (const row of [{ chip: "mi350x", cluster: "mem1" }, { chip: "MI350X", cluster: "mem1" }, { cluster: "onenexus-alpha", chip: "mi300x" }]) {
+    assert.throws(() => assertRunnerCluster(row, "mem1"), (error) => {
       assert.equal(error.code, "environment.platform-stopped");
       assert.match(error.message, /onenexus-alpha/);
       return true;
     });
   }
-  assert.doesNotThrow(() => assertRunnerCluster({ chip: "mi300x", cluster: "mem1" }));
-  assert.doesNotThrow(() => assertRunnerCluster({ chip: "mi355x" }));
+  assert.doesNotThrow(() => assertRunnerCluster({ chip: "mi300x", cluster: "mem1" }, "mem1"));
+});
+
+test("the runner refuses any row or cluster it cannot prove is mem1", () => {
+  for (const [row, cluster] of [
+    [{ chip: "mi355x" }, "mem1"],
+    [undefined, "mem1"],
+    [{ chip: "mi300x", cluster: "beta" }, "mem1"],
+    [{ chip: "mi300x", cluster: "mem1" }, "beta"],
+    [{ chip: "mi300x", cluster: "mem1" }, undefined],
+  ]) {
+    assert.throws(() => assertRunnerCluster(row, cluster), (error) => {
+      assert.equal(error.code, "environment.platform-stopped");
+      assert.match(error.message, /mem1/);
+      return true;
+    }, JSON.stringify({ row, cluster }));
+  }
 });

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { checkAgentReadiness } from "../lib/agent-readiness.mjs";
-import { readRunnerConfig, runRunnerController, RUNNER_TOKEN_ENV } from "../lib/runner-controller.mjs";
+import { readRunnerConfig, runRunnerController, RUNNER_TOKEN_ENV, stopOnControllerExit } from "../lib/runner-controller.mjs";
 
 const IMAGE = `registry.example.com/hurdle-sandbox@sha256:${"0".repeat(64)}`;
 
@@ -66,6 +66,8 @@ test("the run config is one file every container reads", async (t) => {
   await assert.rejects(readRunnerConfig(configPath), /schemaVersion/);
   await writeFile(configPath, JSON.stringify({ ...config, runVolume: "relative" }));
   await assert.rejects(readRunnerConfig(configPath), /runVolume/);
+  await writeFile(configPath, JSON.stringify({ ...config, hurdle: { ...config.hurdle, argv: [...config.hurdle.argv, "--runtime", "/elsewhere.json"] } }));
+  await assert.rejects(readRunnerConfig(configPath), /--runtime/);
 });
 
 test("the controller runs Hurdle with the pod's token file, the runner Guardian and the engine bridge", async (t) => {
@@ -92,9 +94,12 @@ test("the controller runs Hurdle with the pod's token file, the runner Guardian 
   assert.equal(io.cwd, config.hurdle.cwd);
   assert.deepEqual(JSON.parse(await readFile(runtimePath, "utf8")), {
     schemaVersion: 1,
-    environment: { kind: "kubernetes", tokenEnv: RUNNER_TOKEN_ENV, settings: config.sandbox },
+    // Sandboxes are created with the same in-cluster CA the kubeconfig names.
+    environment: { kind: "kubernetes", tokenEnv: RUNNER_TOKEN_ENV, settings: { caFile: config.cluster.caFile, ...config.sandbox } },
     resultStore: { kind: "local", root: join(config.runVolume, "controller", "results") },
   });
+  // The exit record lets the guardian and composer containers stop, so the Job completes.
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 0 });
 
   // The controller's environment holds stand-ins, never a provider key.
   assert.notEqual(overrides.env.CODEX_API_KEY, "sk-must-not-pass");
@@ -126,6 +131,55 @@ test("an onenexus-alpha row is a platform stop before Hurdle, the kubeconfig or 
   const stopped = JSON.parse(await readFile(join(config.runVolume, "controller", "platform-stop.json"), "utf8"));
   assert.equal(stopped.code, "environment.platform-stopped");
   assert.match(stopped.message, /onenexus-alpha/);
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 1 });
+});
+
+test("a run config that does not name mem1 is a platform stop", async (t) => {
+  const { config } = await runnerPod(t, { row: { chip: "mi300x" } });
+  const cli = fakeCli();
+  assert.equal(await runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli }), 1);
+  assert.equal(cli.calls.length, 0);
+  assert.equal(existsSync(config.kubeconfigPath), false);
+});
+
+test("the controller writes its exit record when Hurdle or the start fails", async (t) => {
+  const { config } = await runnerPod(t);
+  await assert.rejects(runRunnerController(config, {
+    env: {},
+    createFrameworkCli: () => ({ async main() { throw new Error("boom"); } }),
+  }), /boom/);
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 1 });
+});
+
+test("the sidecar containers stop when the controller's exit record appears", async (t) => {
+  const { config } = await runnerPod(t);
+  const stop = new AbortController();
+  const watching = stopOnControllerExit(config, stop, { pollMs: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(stop.signal.aborted, false);
+  await writeFile(join(config.runVolume, "controller", "exit.json"), JSON.stringify({ exitCode: 0 }));
+  await watching;
+  assert.equal(stop.signal.aborted, true);
+  // An already-aborted controller ends the watch at once.
+  await stopOnControllerExit(config, stop, { pollMs: 10 });
+});
+
+test("a Composer that has exited makes new runs a platform stop", async (t) => {
+  const { config } = await runnerPod(t);
+  const cli = fakeCli();
+  const environments = [];
+  await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: cli.createFrameworkCli,
+    createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
+  });
+  cli.calls[0].overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
+  await writeFile(join(config.runVolume, "composer", "exited.json"), JSON.stringify({ reason: "the Composer sidecar exited" }));
+  await assert.rejects(environments[0].guardian.prepare({ profile: "external-guardian-http-metadata-v1" }), (error) => {
+    assert.equal(error.code, "environment.platform-stopped");
+    assert.match(error.message, /Composer/);
+    return true;
+  });
 });
 
 test("the controller waits for Composer's ready record before starting Hurdle", async (t) => {

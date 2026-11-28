@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -29,6 +30,11 @@ export async function readRunnerConfig(path) {
     if (typeof config[name] !== "string" || !isAbsolute(config[name])) {
       throw new TypeError(`runner config ${name} must be an absolute path`);
     }
+  }
+  // The controller adds the generated Runtime Profile itself.
+  const argv = Array.isArray(config.hurdle?.argv) ? config.hurdle.argv : [];
+  if (argv.some((arg) => arg === "--runtime" || String(arg).startsWith("--runtime="))) {
+    throw new TypeError("runner config hurdle.argv must not name --runtime");
   }
   return config;
 }
@@ -66,6 +72,33 @@ function runnerReadiness(check) {
   };
 }
 
+const platformStop = (message) => Object.assign(new Error(message), { code: "environment.platform-stopped" });
+
+// The composer container writes `exited.json` when its sidecar dies; from then
+// on no run can reach a model, so a new sandbox is a platform stop.
+function composerGuardedGuardian(guardian, config) {
+  const exited = join(recordDir(config, "composer"), "exited.json");
+  return Object.freeze({
+    ...guardian,
+    async prepare(input) {
+      if (existsSync(exited)) {
+        throw platformStop("the runner pod's Composer container exited; the platform stopped this run, not the Agent");
+      }
+      return guardian.prepare(input);
+    },
+  });
+}
+
+// The guardian and composer containers run until the controller's exit record
+// appears, so the Job completes when Hurdle does.
+export async function stopOnControllerExit(config, controller, { pollMs = 1000 } = {}) {
+  const exit = join(recordDir(config, "controller"), "exit.json");
+  while (!controller.signal.aborted) {
+    if (existsSync(exit)) return controller.abort();
+    await delay(pollMs);
+  }
+}
+
 async function waitForComposer(config, timeoutMs, pollMs) {
   const ready = join(recordDir(config, "composer"), "ready.json");
   const deadline = Date.now() + timeoutMs;
@@ -91,8 +124,22 @@ export async function runRunnerController(config, {
 } = {}) {
   const records = recordDir(config, "controller");
   await mkdir(records, { recursive: true });
+  let exitCode = 1;
   try {
-    assertRunnerCluster(config.row);
+    exitCode = await runHurdle(config, records, {
+      env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs,
+    });
+    return exitCode;
+  } finally {
+    await writeJson(join(records, "exit.json"), { exitCode });
+  }
+}
+
+async function runHurdle(config, records, {
+  env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs,
+}) {
+  try {
+    assertRunnerCluster(config.row, config.cluster?.name);
   } catch (error) {
     if (error.code !== "environment.platform-stopped") throw error;
     await writeJson(join(records, "platform-stop.json"), { code: error.code, message: error.message });
@@ -106,11 +153,15 @@ export async function runRunnerController(config, {
   const runtimePath = join(records, "runtime.json");
   await writeJson(runtimePath, {
     schemaVersion: 1,
-    environment: { kind: "kubernetes", tokenEnv: RUNNER_TOKEN_ENV, settings: config.sandbox },
+    // Sandboxes are created with the in-cluster CA the kubeconfig names.
+    environment: { kind: "kubernetes", tokenEnv: RUNNER_TOKEN_ENV, settings: { caFile: config.cluster.caFile, ...config.sandbox } },
     resultStore: { kind: "local", root: join(records, "results") },
   });
   const base = Object.fromEntries(["PATH", "HOME"].filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
-  const guardian = createRunnerGuardianController({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") });
+  const guardian = composerGuardedGuardian(
+    createRunnerGuardianController({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") }),
+    config,
+  );
   const cli = createFrameworkCli({
     env: { ...base, [RUNNER_TOKEN_ENV]: TOKEN_STAND_IN, CODEX_API_KEY: AGENT_KEY_STAND_IN },
     environmentSource: "runner pod",

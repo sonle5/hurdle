@@ -13,7 +13,15 @@ record to one run volume.
 
 The pod sets `automountServiceAccountToken: false` and does not set
 `shareProcessNamespace`. The controller's token is a projected volume; the pod
-spec itself belongs to the platform repository.
+spec itself belongs to the platform repository. The spec must meet these
+constraints:
+
+- All three containers run as one UID. The handoff, the policy files and the
+  kubeconfig are 0600 and the record directories 0700, so a second UID cannot
+  read them.
+- `guardian-link` and `composer-handoff` are `emptyDir` volumes with
+  `medium: Memory`, because they hold the per-run control tokens and the
+  gateway token.
 
 ## Credentials
 
@@ -56,13 +64,30 @@ controller's child.
    line, and wait for `ready`.
 3. `set_one_nexus_without_chatgpt_sign_in {enabled:true}`, then
    `create_codex_gateway_provider`, `select_codex_gateway_provider` and
-   `start_proxy_server`.
+   `start_proxy_server`. One Nexus stays the active provider after a create,
+   so the launcher selects the one provider id the create added. It stops if
+   the create adds no single new id, if the select leaves another provider
+   active, or if the proxy address is not an IP with a valid port.
 4. Read the gateway token with `sqlite3 -readonly` from Composer's database.
 5. Write the handoff, then `<runVolume>/composer/ready.json` with Composer's
    `version`, `schemaVersion` and `bridgeProtocol` (no secret).
 
-The controller waits for that ready record before starting Hurdle. On SIGTERM
-the launcher sends the sidecar's `shutdown` frame.
+The controller waits for that ready record before starting Hurdle. Plain lines
+from dbus and Xvfb on the sidecar's stdout are skipped. Each start step has one
+deadline (5 minutes). On SIGTERM the launcher sends the sidecar's `shutdown`
+frame, then signals its process group after a grace period.
+
+If a start step fails or the sidecar exits, the launcher removes the handoff
+and writes `<runVolume>/composer/exited.json` with the reason (no secret). The
+controller then refuses new sandboxes as a platform stop
+(`environment.platform-stopped`), not an Agent failure.
+
+## Stopping
+
+The controller writes `<runVolume>/controller/exit.json` with its exit code on
+every path, including a platform stop and a thrown error. The guardian and
+composer containers watch for that file and stop, so the Job completes when
+Hurdle does.
 
 ## Run config
 
@@ -105,14 +130,17 @@ All three entrypoints take the same JSON file, as their first argument or
 ```
 
 The controller generates the Runtime Profile (`<runVolume>/controller/runtime.json`)
-with a local Result Store at `<runVolume>/controller/results`.
+with a local Result Store at `<runVolume>/controller/results`. Its sandbox
+settings add the cluster's `caFile`. `hurdle.argv` must not name `--runtime`.
 
 ## onenexus-alpha
 
-The runner serves mem1 only. A row on `onenexus-alpha` (chip `mi350x`) is a
-platform stop: the controller writes `controller/platform-stop.json` with code
-`environment.platform-stopped` and exits 1 before it writes a kubeconfig or
-starts Hurdle.
+The runner serves mem1 only, and fails closed: a row runs only when both the
+row's `cluster` and the run config's `cluster.name` are `mem1`. A row on
+`onenexus-alpha` (chip `mi350x`), a row without a cluster, and any other
+cluster are platform stops. The controller writes `controller/platform-stop.json`
+with code `environment.platform-stopped` and exits 1 before it writes a
+kubeconfig or starts Hurdle.
 
 ## Not yet exercised on a real cluster
 
@@ -124,3 +152,7 @@ These parts are tested with fakes only:
 - `kubectl exec` through the written kubeconfig and a rotating projected token;
 - a real mitmdump with `generic_guardian.py` in the guardian container,
   forwarding to Composer's proxy.
+
+Not built yet: the `composer-usage.jsonl` export of Composer's
+`proxy_request_logs` (build contract §3). The Guardian's usage log is the only
+usage record for now.
