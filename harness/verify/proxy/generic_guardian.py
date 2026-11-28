@@ -21,7 +21,7 @@ import socket
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from mitmproxy import http
 
@@ -217,7 +217,8 @@ def _valid_path(path: object) -> bool:
 
 BLOCKED_REQUESTS = frozenset(_load_blocked_requests())
 
-_UPSTREAM_PREFIX = re.compile(r"(/[A-Za-z0-9._~-]+)*")
+# Plain origin-path segments; `.` and `..` would let the prefix name another path.
+_UPSTREAM_PREFIX = re.compile(r"(/(?!\.\.?(?:/|$))[A-Za-z0-9._~-]+)*")
 
 
 def _load_upstreams() -> dict[str, tuple[str, str, int, str]]:
@@ -276,10 +277,15 @@ def _load_token_ceiling() -> int | None:
 
 UPSTREAMS = _load_upstreams()
 TOKEN_CEILING = _load_token_ceiling()
-USAGE_LOG_PATH = os.environ.get("TAE_EGRESS_USAGE_LOG") or os.path.join(
-    os.path.dirname(LOG_PATH), "model-usage.jsonl"
-)
+# Never a default beside the journal: the Guardian's own directory is removed
+# with it, before the run's records are fetched.
+USAGE_LOG_PATH = os.environ.get("TAE_EGRESS_USAGE_LOG") or None
+if UPSTREAMS and USAGE_LOG_PATH is None:
+    raise RuntimeError("model routes need TAE_EGRESS_USAGE_LOG")
 MAX_USAGE_LOG_BYTES = 4 * 1024 * 1024
+# Kept free of model-usage rows, so the model-ceiling row and the single
+# usage-log-truncated row are always written.
+USAGE_LOG_RESERVE = 1024
 # A usage object sits in a small final SSE event or a JSON body; larger bodies
 # or event lines are not parsed for it.
 MAX_USAGE_BODY_BYTES = 8 * 1024 * 1024
@@ -538,6 +544,20 @@ class _ResponseScrubber:
         return data[: len(data) - keep]
 
 
+def _plain_origin_path(target: str) -> bool:
+    """Whether a request target is an origin-form path an operator prefix can
+    be joined to: no dot segment, empty segment or backslash, raw or
+    percent-encoded, and nothing encoded twice. An upstream that normalises
+    such a path could otherwise serve a route outside the prefix."""
+    path = target.partition("?")[0]
+    if not path.startswith("/"):
+        return False
+    decoded = unquote(path)
+    if "%" in decoded or "\\" in decoded or "//" in decoded:
+        return False
+    return all(segment not in (".", "..") for segment in decoded.split("/"))
+
+
 def _token_count(value: object) -> int:
     return value if type(value) is int and 0 <= value <= MAX_SAFE_COUNTER else 0
 
@@ -556,6 +576,9 @@ class _ModelUsage:
         self.buffer = b""
         self.oversized = False
         self.usage: dict[str, int] = {}
+        # Whether a response's final usage was read; Anthropic's
+        # message_start usage is only its first count.
+        self.final = False
 
     def feed(self, chunk: bytes) -> None:
         if self.oversized:
@@ -589,12 +612,12 @@ class _ModelUsage:
             return
         if not isinstance(document, dict):
             return
-        for holder in (document, document.get("response"), document.get("message")):
+        for holder, final in ((document, True), (document.get("response"), True), (document.get("message"), False)):
             usage = holder.get("usage") if isinstance(holder, dict) else None
-            if isinstance(usage, dict):
-                self._overlay(usage)
+            if isinstance(usage, dict) and self._overlay(usage) and final:
+                self.final = True
 
-    def _overlay(self, usage: dict) -> None:
+    def _overlay(self, usage: dict) -> bool:
         details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
         fields = {
             "input_tokens": usage.get("input_tokens", usage.get("prompt_tokens")),
@@ -605,21 +628,28 @@ class _ModelUsage:
             "cache_read_input_tokens": usage.get("cache_read_input_tokens"),
             "cache_creation_input_tokens": usage.get("cache_creation_input_tokens"),
         }
+        read = False
         for name, value in fields.items():
             if type(value) is int:
                 self.usage[name] = _token_count(value)
+                read = True
+        return read
 
-    def record(self) -> dict[str, int]:
+    def record(self) -> dict[str, object]:
+        """Usage never read is null, never a zero; usage_missing says the
+        final count was not read, so the counted tokens may be short."""
         usage = self.usage
+        known = bool(usage)
         separate_reads = usage.get("cache_read_input_tokens", 0)
         creation = usage.get("cache_creation_input_tokens", 0)
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
         return {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read_tokens": separate_reads or usage.get("cached_input_tokens", 0),
-            "cache_creation_tokens": creation,
+            "input_tokens": input_tokens if known else None,
+            "output_tokens": output_tokens if known else None,
+            "cache_read_tokens": (separate_reads or usage.get("cached_input_tokens", 0)) if known else None,
+            "cache_creation_tokens": creation if known else None,
+            "usage_missing": not self.final,
             # Every token the provider processed, each counted once.
             "counted": input_tokens + output_tokens + separate_reads + creation,
         }
@@ -672,12 +702,21 @@ class GenericGuardian:
         self._usage: dict[str, _ModelUsage] = {}
         # Client connection id -> the model host whose upstream it was sent to.
         self._model_clients: dict[object, str] = {}
+        # Streamed Chat Completions requests, buffered so they can be made to
+        # report usage.
+        self._chat_requests: set[str] = set()
         self.run_tokens_total = 0
         self.ceiling_reached = False
         self.usage_bytes = 0
+        self.usage_dropped = 0
+        self._usage_marker: tuple[int, str] | None = None
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
         with open(LOG_PATH, "xb"):
             pass
+        if USAGE_LOG_PATH is not None:
+            # A reused path would mix runs; like the journal, refuse it.
+            with open(USAGE_LOG_PATH, "xb"):
+                pass
 
     def _digest(self) -> str | None:
         if self.active != 0:
@@ -830,6 +869,7 @@ class GenericGuardian:
         self._scrub.pop(flow.id, None)
         self._models.pop(flow.id, None)
         self._usage.pop(flow.id, None)
+        self._chat_requests.discard(flow.id)
         if self._started.pop(flow.id, None) is not None:
             self.active = max(0, self.active - 1)
         flow.request.stream = False
@@ -864,6 +904,29 @@ class GenericGuardian:
         except Exception:
             self._refuse_on_failure(flow)
 
+    def request(self, flow: http.HTTPFlow) -> None:
+        if flow.id not in self._chat_requests:
+            return
+        self._chat_requests.discard(flow.id)
+        try:
+            self._require_usage(flow)
+        except Exception:
+            self._refuse_on_failure(flow)
+
+    def _require_usage(self, flow: http.HTTPFlow) -> None:
+        # A Chat Completions stream reports usage only when asked to, and the
+        # Agent writes the request; a stream left without it still ends with
+        # usage missing, which trips the ceiling.
+        try:
+            document = json.loads(flow.request.content or b"")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(document, dict) or not document.get("stream"):
+            return
+        options = document.get("stream_options")
+        document["stream_options"] = {**(options if isinstance(options, dict) else {}), "include_usage": True}
+        flow.request.content = json.dumps(document, separators=(",", ":")).encode("utf-8")
+
     def _route_model(self, flow: http.HTTPFlow, host: str) -> bool:
         """Swaps the credential of a request to an operator-mapped model host
         and sends it to that host's loopback upstream. False when refused.
@@ -871,9 +934,19 @@ class GenericGuardian:
         The request was checked against the public name the Agent sent; only
         the operator's map, never the request, picks the loopback address.
         """
+        if not _plain_origin_path(flow.request.path):
+            flow.response = http.Response.make(403, b"model path rejected")
+            return False
+        if flow.request.headers.get("upgrade") is not None:
+            # A WebSocket session's usage is not read; refused, never left uncounted.
+            flow.response = http.Response.make(403, b"model websocket refused")
+            return False
         if not self._may_substitute(flow, host):
             flow.response = http.Response.make(403, b"model route rejected")
             return False
+        # A soft ceiling: it is checked when a request starts and counted when
+        # it ends, so N requests in flight together can overshoot it by up to
+        # N responses.
         if self.ceiling_reached:
             flow.response = http.Response.make(
                 429, b"run token ceiling reached", {"content-type": "text/plain; charset=utf-8"},
@@ -883,6 +956,8 @@ class GenericGuardian:
         scheme, address, port, prefix = UPSTREAMS[host]
         request = flow.request
         self._models[flow.id] = (host, request.path)
+        if request.method.upper() == "POST" and urlsplit(request.path).path.endswith("/chat/completions"):
+            self._chat_requests.add(flow.id)
         request.scheme = scheme
         request.host = address
         request.port = port
@@ -922,7 +997,7 @@ class GenericGuardian:
             else:
                 self._substitute(flow, host)
             self._passthrough.add(flow.id)
-            flow.request.stream = True
+            flow.request.stream = flow.id not in self._chat_requests
             return
         if host not in CAPTURE_HOSTS:
             if not INTERCEPT_ALL:
@@ -942,8 +1017,9 @@ class GenericGuardian:
             else:
                 # Agent credentials are substituted here too, under the same guard.
                 self._substitute(flow, host)
-            # Never buffer agent model streams or package downloads.
-            flow.request.stream = True
+            # Never buffer agent model streams or package downloads; a Chat
+            # Completions request body is buffered so request() can change it.
+            flow.request.stream = flow.id not in self._chat_requests
             self._observed[flow.id] = time.monotonic()
             return
         if self.sealed:
@@ -1081,7 +1157,9 @@ class GenericGuardian:
         # The model-usage log sits beside the sealed journal, whose rows are a
         # closed evidence schema; it has its own byte bound.
         line = (json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
-        if self.usage_bytes + len(line) > MAX_USAGE_LOG_BYTES:
+        limit = MAX_USAGE_LOG_BYTES - (0 if row["kind"] == "model-ceiling" else USAGE_LOG_RESERVE)
+        if self.usage_bytes + len(line) > limit:
+            self._mark_dropped()
             return
         with open(USAGE_LOG_PATH, "ab") as handle:
             handle.write(line)
@@ -1089,15 +1167,37 @@ class GenericGuardian:
             os.fsync(handle.fileno())
         self.usage_bytes += len(line)
 
+    def _mark_dropped(self) -> None:
+        """Counts a row the cap dropped in one usage-log-truncated row, written
+        at the first drop and rewritten in place after each later one. Its
+        numbers are padded to a fixed width, so the row keeps its length; a
+        count kept for close would be lost when the Guardian is killed."""
+        self.usage_dropped += 1
+        with open(USAGE_LOG_PATH, "r+b") as handle:
+            if self._usage_marker is None:
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                self._usage_marker = (handle.seek(0, os.SEEK_END), now)
+            offset, at = self._usage_marker
+            line = (
+                '{"kind":"usage-log-truncated","v":1,"at":%s,"dropped":%-16d,"run_tokens_total":%-16d}\n'
+                % (json.dumps(at), self.usage_dropped, self.run_tokens_total)
+            ).encode("ascii")
+            if offset == handle.seek(0, os.SEEK_END):
+                self.usage_bytes += len(line)
+            handle.seek(offset)
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+
     def _finish_model(self, flow: http.HTTPFlow, status_code: int | None) -> None:
-        host, _ = self._models[flow.id]
-        reader = self._usage.pop(flow.id, None)
-        if reader is None:
-            return
-        if not isinstance(getattr(flow.response, "stream", None), _UsageTap):
+        host, path = self._models[flow.id]
+        # No reader: the request failed before its response started.
+        reader = self._usage.pop(flow.id, None) or _ModelUsage(False)
+        response = flow.response
+        if response is not None and not isinstance(getattr(response, "stream", None), _UsageTap):
             # Buffered: a compressed body, or the stream never started.
             try:
-                reader.feed(flow.response.content or b"")
+                reader.feed(response.content or b"")
             except ValueError:
                 pass
         # Idempotent: a stream's empty final chunk may already have finished it.
@@ -1107,7 +1207,8 @@ class GenericGuardian:
         self.run_tokens_total = min(MAX_SAFE_COUNTER, self.run_tokens_total + counted)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         scheme, address, port, _ = UPSTREAMS[host]
-        request_id = flow.response.headers.get("x-request-id") or flow.response.headers.get("request-id")
+        headers = response.headers if response is not None else {}
+        request_id = headers.get("x-request-id") or headers.get("request-id")
         self._write_usage({
             "kind": "model-usage",
             "v": 1,
@@ -1120,13 +1221,24 @@ class GenericGuardian:
             "request_id": request_id if isinstance(request_id, str) and len(request_id) <= 256 else None,
             "upstream": f"{scheme}://{address}:{port}",
         })
-        if TOKEN_CEILING is not None and not self.ceiling_reached and self.run_tokens_total >= TOKEN_CEILING:
+        # Fail closed: a request that may have been billed (one that is not a
+        # read or a free token count, answered 2xx or broken off) without its
+        # final usage read trips the ceiling as if it had reached it.
+        unknown = (
+            usage["usage_missing"]
+            and (status_code is None or 200 <= status_code < 300)
+            and flow.request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+            and not urlsplit(path).path.endswith("/messages/count_tokens")
+        )
+        reached = TOKEN_CEILING is not None and self.run_tokens_total >= TOKEN_CEILING
+        if TOKEN_CEILING is not None and not self.ceiling_reached and (reached or unknown):
             self.ceiling_reached = True
             self._write_usage({
                 "kind": "model-ceiling",
                 "v": 1,
                 "at": now,
                 "host": host,
+                "reason": "tokens" if reached else "usage-missing",
                 "run_tokens_total": self.run_tokens_total,
                 "ceiling": TOKEN_CEILING,
             })
@@ -1604,11 +1716,14 @@ class GenericGuardian:
 
     def error(self, flow: http.HTTPFlow) -> None:
         self._scrub.pop(flow.id, None)
-        self._usage.pop(flow.id, None)
-        if flow.id in self._passthrough:
-            self._models.pop(flow.id, None)
+        self._chat_requests.discard(flow.id)
+        if flow.id in self._models:
+            # Counts the usage already read; a broken-off model request may
+            # still have been billed.
+            self._finish_model(flow, None)
         if flow.id in self._passthrough:
             self._passthrough.discard(flow.id)
+            self._models.pop(flow.id, None)
             return
         if flow.id in self._observed:
             if flow.id in self._observed_websockets:

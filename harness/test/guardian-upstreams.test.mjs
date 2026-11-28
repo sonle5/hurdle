@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -35,13 +35,21 @@ socket.getaddrinfo = getaddrinfo
 
 addon = runpy.run_path(os.environ["GUARDIAN_PATH"])["addons"][0]
 REAL, STAND_IN = os.environ["REAL"], os.environ["STAND_IN"]
-USAGE = os.path.join(os.path.dirname(os.environ["TAE_EGRESS_LOG"]), "model-usage.jsonl")
+USAGE = os.environ.get("TAE_EGRESS_USAGE_LOG")
 
 def flow(flow_id, host, path="/v1/responses", scheme="https", port=443, client="client-1"):
     request = types.SimpleNamespace(pretty_host=host, host=host, path=path, method="post", scheme=scheme,
         port=port, headers={"authorization": "Bearer " + STAND_IN}, stream=False, authority="")
     return types.SimpleNamespace(id=flow_id, request=request, response=None,
         client_conn=types.SimpleNamespace(id=client))
+
+def aborted(value, chunks, content_type="text/event-stream"):
+    # The stream breaks after these chunks: mitmproxy calls error(), never response().
+    value.response = Response.make(200, b"", {"content-type": content_type})
+    addon.responseheaders(value)
+    for chunk in chunks:
+        value.response.stream(chunk)
+    addon.error(value)
 
 def connect(client, address):
     server = types.SimpleNamespace(id="server-" + client + str(address), address=address, error=None, sni=None)
@@ -86,6 +94,7 @@ function run(t, script, env = {}) {
       TAE_EGRESS_SUBSTITUTIONS: SUBSTITUTIONS,
       TAE_EGRESS_INTERCEPT_ALL: "1",
       TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/codex" }),
+      TAE_EGRESS_USAGE_LOG: join(root, "model-usage.jsonl"),
       REAL,
       STAND_IN,
       ...env,
@@ -113,6 +122,11 @@ test("an invalid upstream map or ceiling refuses start", (t) => {
     JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/codex?x=1" }),
     JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/codex#x" }),
     JSON.stringify({ "api.openai.com": 4100 }),
+    // The path prefix is a plain origin path, without dot segments.
+    JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/codex/.." }),
+    JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/./codex" }),
+    JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/co%2Fdex" }),
+    JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/codex;x" }),
   ];
   for (const upstreams of invalid) {
     const result = run(t, "", { TAE_EGRESS_UPSTREAMS: upstreams });
@@ -126,6 +140,164 @@ test("an invalid upstream map or ceiling refuses start", (t) => {
   const unmapped = run(t, "", { TAE_EGRESS_UPSTREAMS: "", TAE_EGRESS_TOKEN_CEILING: "100" });
   assert.match(unmapped.stderr, /token ceiling needs a model route/);
   runAddon(t, "", { TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.openai.com": "https://[::1]:4100/codex" }) });
+  runAddon(t, "", { TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.openai.com": "http://127.0.0.1:4100/v1.0/co.dex" }) });
+});
+
+test("model routes need an explicit usage log that no earlier run wrote", (t) => {
+  // Never a default inside the Guardian's own directory, which is deleted with it.
+  const unset = run(t, "", { TAE_EGRESS_USAGE_LOG: "" });
+  assert.notEqual(unset.status, 0);
+  assert.match(unset.stderr, /model routes need TAE_EGRESS_USAGE_LOG/);
+  runAddon(t, 'assert type(addon).__init__.__globals__["USAGE_LOG_PATH"] is None', { TAE_EGRESS_UPSTREAMS: "", TAE_EGRESS_USAGE_LOG: "" });
+  const root = mkdtempSync(join(tmpdir(), "tae-usage-reused-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const reused = join(root, "model-usage.jsonl");
+  writeFileSync(reused, "");
+  const result = run(t, "", { TAE_EGRESS_USAGE_LOG: reused });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /FileExistsError/);
+});
+
+test("a model path that could leave the operator's prefix is refused before the credential swap", (t) => {
+  runAddon(t, String.raw`
+for index, path in enumerate(["/../admin", "/%2e%2e/admin", "/%2E%2e/admin", "/v1/./responses", "/v1/%2E/x",
+        "/v1/x%2f..%2fadmin", "//evil.example/x", "/v1//responses", "/v1\\..\\admin", "/v1/%5c..%5cadmin",
+        "/v1/%5C", "/v1/%252e%252e/admin", "http://127.0.0.1:4100/admin", "*", "v1/responses"]):
+    value = flow("path-" + str(index), "api.openai.com", path=path)
+    addon.requestheaders(value)
+    assert value.response is not None and value.response.status_code == 403, path
+    assert (value.request.host, value.request.path) == ("api.openai.com", path), path
+    assert value.request.headers["authorization"] == "Bearer " + STAND_IN, path
+# A query keeps its own characters; only the path is checked.
+value = flow("query", "api.openai.com", path="/v1/messages?beta=true&x=a/../b")
+addon.requestheaders(value)
+assert value.response is None and value.request.path == "/codex/v1/messages?beta=true&x=a/../b", value.request.path
+`);
+});
+
+test("a model WebSocket upgrade is refused rather than left uncounted", (t) => {
+  runAddon(t, String.raw`
+value = flow("upgrade", "api.openai.com")
+value.request.method = "get"
+value.request.headers.update({"upgrade": "websocket", "connection": "Upgrade"})
+addon.requestheaders(value)
+assert value.response is not None and value.response.status_code == 403
+assert value.request.host == "api.openai.com" and value.request.headers["authorization"] == "Bearer " + STAND_IN
+`);
+});
+
+test("a streamed Chat Completions request is made to report its usage", (t) => {
+  runAddon(t, String.raw`
+for index, body in enumerate([{"model": "m", "stream": True}, {"model": "m", "stream": True, "stream_options": {"include_usage": False}}]):
+    value = flow("chat-" + str(index), "api.openai.com", path="/v1/chat/completions")
+    addon.requestheaders(value)
+    assert value.response is None
+    # Buffered, so the body can be changed before it is sent.
+    assert value.request.stream is False
+    value.request.content = json.dumps(body).encode()
+    addon.request(value)
+    sent = json.loads(value.request.content)
+    assert sent["stream_options"]["include_usage"] is True and sent["model"] == "m", sent
+# Other model requests still stream, and a non-streamed body is left alone.
+responses = flow("responses", "api.openai.com")
+addon.requestheaders(responses)
+assert responses.request.stream is True
+plain = flow("plain-chat", "api.openai.com", path="/v1/chat/completions")
+addon.requestheaders(plain)
+plain.request.content = b'{"model": "m"}'
+addon.request(plain)
+assert plain.request.content == b'{"model": "m"}'
+`);
+});
+
+test("unknown usage is never a zero, and it trips the ceiling", (t) => {
+  // The review's probe: a Chat Completions stream that ends with no usage event.
+  runAddon(t, String.raw`
+value = flow("no-usage", "api.openai.com", path="/v1/chat/completions")
+addon.requestheaders(value)
+chunk = b'data: {"choices": [{"delta": {"content": "hi"}}], "usage": null}\n\ndata: [DONE]\n\n'
+respond(value, None, "text/event-stream", [chunk])
+row = usage_lines()[0]
+assert (row["input_tokens"], row["output_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"]) == (None, None, None, None), row
+assert row["usage_missing"] is True and row["run_tokens_total"] == 0, row
+ceiling = usage_lines()[1]
+assert ceiling["kind"] == "model-ceiling" and ceiling["reason"] == "usage-missing", ceiling
+later = flow("later", "api.openai.com")
+addon.requestheaders(later)
+assert later.response.status_code == 429
+`, { TAE_EGRESS_TOKEN_CEILING: "1000000" });
+  // A provider's refusal carries no usage and is not billed: recorded, not tripped.
+  runAddon(t, String.raw`
+value = flow("refused", "api.openai.com")
+addon.requestheaders(value)
+value.response = Response.make(400, b"", {"content-type": "application/json"})
+addon.responseheaders(value)
+value.response.stream(b'{"error": {"message": "bad"}}')
+value.response.stream(b"")
+addon.response(value)
+assert [row["usage_missing"] for row in usage_lines()] == [True]
+later = flow("later", "api.openai.com")
+addon.requestheaders(later)
+assert later.response is None
+`, { TAE_EGRESS_TOKEN_CEILING: "1000000" });
+});
+
+test("an aborted model stream counts the usage already read", (t) => {
+  // The review's probe: message_start reports 50,000 input tokens, then the stream breaks.
+  runAddon(t, String.raw`
+value = flow("aborted", "api.anthropic.com", path="/v1/messages")
+addon.requestheaders(value)
+start = json.dumps({"type": "message_start", "message": {"usage": {"input_tokens": 50000, "output_tokens": 1}}})
+aborted(value, [("event: message_start\ndata: " + start + "\n\n").encode()])
+row = usage_lines()[0]
+assert row["kind"] == "model-usage" and row["status"] is None, row
+assert row["input_tokens"] == 50000 and row["usage_missing"] is True and row["run_tokens_total"] == 50001, row
+assert usage_lines()[1]["kind"] == "model-ceiling"
+later = flow("later", "api.anthropic.com", path="/v1/messages")
+addon.requestheaders(later)
+assert later.response.status_code == 429
+`, {
+    TAE_EGRESS_UPSTREAMS: JSON.stringify({ "api.anthropic.com": "http://127.0.0.1:4100/claude" }),
+    TAE_EGRESS_TOKEN_CEILING: "1000000",
+  });
+  // A stream that breaks after its final usage event is fully counted.
+  runAddon(t, String.raw`
+value = flow("late-abort", "api.openai.com")
+addon.requestheaders(value)
+completed = json.dumps({"type": "response.completed", "response": {"usage": {"input_tokens": 11, "output_tokens": 9}}})
+aborted(value, [("data: " + completed + "\n\n").encode()])
+row = usage_lines()[0]
+assert row["usage_missing"] is False and row["run_tokens_total"] == 20, row
+assert len(usage_lines()) == 1
+`, { TAE_EGRESS_TOKEN_CEILING: "1000000" });
+});
+
+test("a full usage log keeps the ceiling row and one marker counting what was dropped", (t) => {
+  runAddon(t, String.raw`
+G = type(addon).__init__.__globals__
+def usage(flow_id, tokens):
+    value = flow(flow_id, "api.openai.com")
+    addon.requestheaders(value)
+    respond(value, json.dumps({"usage": {"input_tokens": tokens, "output_tokens": 0}}).encode())
+usage("first", 10)
+size = os.path.getsize(USAGE)
+# Leave room under the cap for less than one more row.
+addon.usage_bytes = G["MAX_USAGE_LOG_BYTES"] - G["USAGE_LOG_RESERVE"] - size // 2
+usage("second", 20)
+usage("third", 30)
+lines = usage_lines()
+assert [row["kind"] for row in lines] == ["model-usage", "usage-log-truncated"], lines
+assert lines[1]["dropped"] == 2 and lines[1]["run_tokens_total"] == 60, lines
+usage("fourth", 1000)
+lines = usage_lines()
+assert [row["kind"] for row in lines] == ["model-usage", "usage-log-truncated", "model-ceiling"], lines
+assert lines[1]["dropped"] == 3 and lines[1]["run_tokens_total"] == 1060, lines
+assert lines[2]["run_tokens_total"] == 1060, lines
+later = flow("later", "api.openai.com")
+addon.requestheaders(later)
+assert later.response.status_code == 429
+assert usage_lines()[1]["dropped"] == 3
+`, { TAE_EGRESS_TOKEN_CEILING: "1000" });
 });
 
 test("a destination the sandbox names on loopback is still refused while the map is set", (t) => {
@@ -195,7 +367,7 @@ respond(first, json.dumps({"usage": {"input_tokens": 60, "output_tokens": 30,
 lines = usage_lines()
 assert lines == [{"kind": "model-usage", "v": 1, "at": lines[0]["at"], "host": "api.openai.com", "status": 200,
     "input_tokens": 60, "output_tokens": 30, "cache_read_tokens": 20, "cache_creation_tokens": 0,
-    "run_tokens_total": 90, "ceiling": 100, "request_id": "req-1", "upstream": "http://127.0.0.1:4100"}], lines
+    "usage_missing": False, "run_tokens_total": 90, "ceiling": 100, "request_id": "req-1", "upstream": "http://127.0.0.1:4100"}], lines
 
 # Chat Completions usage also counts and reaches the ceiling.
 second = flow("second", "api.openai.com", path="/v1/chat/completions")
@@ -248,8 +420,13 @@ test("the controller passes only the operator's model policy variables to the Gu
   assert.deepEqual(operatorModelPolicy({
     TAE_EGRESS_UPSTREAMS: upstreams,
     TAE_EGRESS_TOKEN_CEILING: "2000000",
+    TAE_EGRESS_USAGE_LOG: "/run/hurdle/model-usage.jsonl",
     TAE_EGRESS_SUBSTITUTIONS: "[]",
     OPENAI_API_KEY: "host-only",
-  }), { TAE_EGRESS_UPSTREAMS: upstreams, TAE_EGRESS_TOKEN_CEILING: "2000000" });
+  }), {
+    TAE_EGRESS_UPSTREAMS: upstreams,
+    TAE_EGRESS_TOKEN_CEILING: "2000000",
+    TAE_EGRESS_USAGE_LOG: "/run/hurdle/model-usage.jsonl",
+  });
   assert.deepEqual(operatorModelPolicy({}), {});
 });
