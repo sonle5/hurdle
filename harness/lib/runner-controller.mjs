@@ -1,0 +1,127 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
+
+import { checkAgentReadiness as checkReadiness } from "./agent-readiness.mjs";
+import { createKubernetesExecutionEnvironment as createKubernetes } from "./execution-environments/kubernetes.mjs";
+import { createRunnerGuardianController } from "./execution-environments/runner-guardian.mjs";
+import { assertRunnerCluster, writeRunnerKubeconfig } from "./runner-pod.mjs";
+
+// The runner pod's controller container (docs/runner-pod.md). It runs Hurdle
+// with the pod's projected ServiceAccount token, the runner Guardian and the
+// engine bridge. It never holds a provider key or Composer's gateway token:
+// both credentials it hands Hurdle are stand-ins.
+
+export const RUNNER_TOKEN_ENV = "HURDLE_RUNNER_KUBERNETES_TOKEN";
+// Hurdle requires a nonblank token variable; the environment reads the token
+// file instead, so this value is never sent.
+const TOKEN_STAND_IN = "runner-pod-token-file";
+// The Agent's credential; the Guardian replaces it with the gateway token.
+const AGENT_KEY_STAND_IN = "runner-pod-composer-gateway";
+const ABSOLUTE_PATHS = ["runVolume", "linkDir", "handoffDir", "kubeconfigPath"];
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// One file every container reads; each writes its records to its own
+// subdirectory of runVolume.
+export async function readRunnerConfig(path) {
+  const config = JSON.parse(await readFile(path, "utf8"));
+  if (config?.schemaVersion !== 1) throw new TypeError("runner config schemaVersion must be 1");
+  for (const name of ABSOLUTE_PATHS) {
+    if (typeof config[name] !== "string" || !isAbsolute(config[name])) {
+      throw new TypeError(`runner config ${name} must be an absolute path`);
+    }
+  }
+  return config;
+}
+
+export const recordDir = (config, container) => join(config.runVolume, container);
+
+async function writeJson(file, value) {
+  const temporary = `${file}.${process.pid}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  await rename(temporary, file);
+}
+
+// Readiness without a provider call: the Agent's key is a stand-in, so only
+// Composer, which holds the real key, can check it. The Guardian is the
+// guardian container's, not a host install.
+function runnerReadiness(check) {
+  const fetch = async (url, init) => {
+    if (url === "https://api.openai.com/v1/models" && init?.headers?.authorization === `Bearer ${AGENT_KEY_STAND_IN}`) {
+      return new Response(null, { status: 200 });
+    }
+    throw new Error("the runner controller makes no provider calls");
+  };
+  return async (input) => {
+    const readiness = await check(input, { fetch, findHostGuardian: () => true });
+    const checks = readiness.checks.map((value) => {
+      if (value.code === "auth.verified" && value.message.startsWith("OpenAI · CODEX_API_KEY")) {
+        return { status: "skip", code: "runner.composer-gateway", message: "Codex · the Composer container holds the provider key; its gateway checks it on the first model call." };
+      }
+      if (value.code === "runtime.host-guardian") {
+        return { status: "pass", code: "runner.guardian", message: "Egress Guardian runs in the runner pod's guardian container." };
+      }
+      return value;
+    });
+    return { ok: checks.every((value) => value.status !== "fail"), checks };
+  };
+}
+
+async function waitForComposer(config, timeoutMs, pollMs) {
+  const ready = join(recordDir(config, "composer"), "ready.json");
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return JSON.parse(await readFile(ready, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    }
+    if (Date.now() >= deadline) throw new Error("Composer did not become ready");
+    await delay(pollMs);
+  }
+}
+
+export async function runRunnerController(config, {
+  env = process.env,
+  io = { cwd: process.cwd(), stdout: process.stdout, stderr: process.stderr },
+  createFrameworkCli,
+  createKubernetesExecutionEnvironment = createKubernetes,
+  checkAgentReadiness = checkReadiness,
+  composerReadyTimeoutMs = 10 * 60_000,
+  pollMs = 500,
+} = {}) {
+  const records = recordDir(config, "controller");
+  await mkdir(records, { recursive: true });
+  try {
+    assertRunnerCluster(config.row);
+  } catch (error) {
+    if (error.code !== "environment.platform-stopped") throw error;
+    await writeJson(join(records, "platform-stop.json"), { code: error.code, message: error.message });
+    io.stderr?.write(`hurdle-runner [${error.code}] ${error.message}\n`);
+    return 1;
+  }
+  await mkdir(dirname(config.kubeconfigPath), { recursive: true });
+  await writeRunnerKubeconfig(config.kubeconfigPath, config.cluster);
+  await waitForComposer(config, composerReadyTimeoutMs, pollMs);
+
+  const runtimePath = join(records, "runtime.json");
+  await writeJson(runtimePath, {
+    schemaVersion: 1,
+    environment: { kind: "kubernetes", tokenEnv: RUNNER_TOKEN_ENV, settings: config.sandbox },
+    resultStore: { kind: "local", root: join(records, "results") },
+  });
+  const base = Object.fromEntries(["PATH", "HOME"].filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
+  const guardian = createRunnerGuardianController({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") });
+  const cli = createFrameworkCli({
+    env: { ...base, [RUNNER_TOKEN_ENV]: TOKEN_STAND_IN, CODEX_API_KEY: AGENT_KEY_STAND_IN },
+    environmentSource: "runner pod",
+    checkAgentReadiness: runnerReadiness(checkAgentReadiness),
+    createKubernetesExecutionEnvironment: ({ settings, progressObserver }) => createKubernetesExecutionEnvironment({
+      tokenFile: config.cluster.tokenFile,
+      settings,
+      progressObserver,
+      guardian,
+      engineBridge: { ...config.engineBridge, env: { ...base, KUBECONFIG: config.kubeconfigPath } },
+    }),
+  });
+  return cli.main([...config.hurdle.argv, "--runtime", runtimePath], { ...io, cwd: config.hurdle.cwd });
+}
