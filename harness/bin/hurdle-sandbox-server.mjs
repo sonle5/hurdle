@@ -26,5 +26,5 @@ const server = createSandboxServer({
   onClosed: () => process.exit(0),
   reconnectWindowMs: RECONNECT_WINDOW_MS + 60_000,
 });
-const { port, flowPort } = await server.listen();
-process.stdout.write(`READY sandbox ${port} ${flowPort}\n`);
+const { port, flowPort, enginePort } = await server.listen();
+process.stdout.write(`READY sandbox ${port} ${flowPort} ${enginePort}\n`);
