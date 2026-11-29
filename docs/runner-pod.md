@@ -61,23 +61,31 @@ controller's child.
    with `HOME` and `NEXUS_COMPOSER_HOME` set to the Composer home and telemetry
    consent unset. The keyring password is random and never stored.
 2. Expect the `starting` frame, send `{"type":"auth","secret"}` as the first
-   line, and wait for `ready`.
+   line, and wait for `ready`. An `error` frame before `ready`, a `ready` with
+   an `initStatus` error, or an `ownership` other than `owner` or `isolated`
+   fails the start at once.
 3. `set_one_nexus_without_chatgpt_sign_in {enabled:true}`, then
    `create_codex_gateway_provider`, `select_codex_gateway_provider` and
    `start_proxy_server`. One Nexus stays the active provider after a create,
    so the launcher selects the one provider id the create added. It stops if
    the create adds no single new id, if the select leaves another provider
-   active, or if the proxy address is not an IP with a valid port.
+   active, or if the proxy is not on loopback (`127.0.0.1` or `::1`) with a
+   valid port.
 4. Read the gateway token with `sqlite3 -readonly` from Composer's database.
-5. Write the handoff, then `<runVolume>/composer/ready.json` with Composer's
-   `version`, `schemaVersion` and `bridgeProtocol` (no secret).
+5. Write the handoff, then `<runVolume>/composer/ready.json` with the pod name,
+   Composer's `version`, `schemaVersion` and `bridgeProtocol` (no secret).
 
-The controller waits for that ready record before starting Hurdle. Plain lines
-from dbus and Xvfb on the sidecar's stdout are skipped. Each start step has one
-deadline (5 minutes). On SIGTERM the launcher sends the sidecar's `shutdown`
-frame, then signals its process group after a grace period.
+The controller waits for that ready record before starting Hurdle, and stops at
+once, as a platform stop, if `exited.json` appears first. Plain lines from dbus
+and Xvfb on the sidecar's stdout are skipped. Each start step has one deadline
+(5 minutes). After `ready` the launcher keeps reading frames, so the sidecar
+never blocks on a full pipe, and stops when an `ownership` frame reports that
+another Composer took routing. On SIGTERM the launcher sends the sidecar's
+`shutdown` frame, then SIGTERM and then SIGKILL to its process group, each
+after a grace period.
 
-If a start step fails or the sidecar exits, the launcher removes the handoff
+If a start step fails, the sidecar exits or Composer loses routing ownership,
+the launcher removes the handoff
 and writes `<runVolume>/composer/exited.json` with the reason (no secret). The
 controller then refuses new sandboxes as a platform stop
 (`environment.platform-stopped`), not an Agent failure.
@@ -88,6 +96,14 @@ The controller writes `<runVolume>/controller/exit.json` with its exit code on
 every path, including a platform stop and a thrown error. The guardian and
 composer containers watch for that file and stop, so the Job completes when
 Hurdle does.
+
+Every record (`ready.json`, `exited.json`, `exit.json`) carries the pod name
+(the containers share the pod's hostname). A reader ignores a record with
+another pod's name, so records left on a reused run volume are not trusted.
+
+A controller that is SIGKILLed or OOM-killed writes no exit record, and the
+other containers keep running. The Job's `activeDeadlineSeconds` bounds that
+case; the pod spec must set it.
 
 ## Run config
 

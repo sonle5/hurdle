@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -15,7 +15,7 @@ async function runnerPod(t, overrides = {}) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const runVolume = join(root, "run");
   for (const dir of ["controller", "guardian", "composer"]) await mkdir(join(runVolume, dir), { recursive: true });
-  await writeFile(join(runVolume, "composer", "ready.json"), JSON.stringify({ version: "3.16.7", schemaVersion: 32 }));
+  await writeFile(join(runVolume, "composer", "ready.json"), JSON.stringify({ pod: hostname(), version: "3.16.7", schemaVersion: 32 }));
   const config = {
     schemaVersion: 1,
     runVolume,
@@ -99,7 +99,7 @@ test("the controller runs Hurdle with the pod's token file, the runner Guardian 
     resultStore: { kind: "local", root: join(config.runVolume, "controller", "results") },
   });
   // The exit record lets the guardian and composer containers stop, so the Job completes.
-  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 0 });
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 0 });
 
   // The controller's environment holds stand-ins, never a provider key.
   assert.notEqual(overrides.env.CODEX_API_KEY, "sk-must-not-pass");
@@ -131,7 +131,7 @@ test("an onenexus-alpha row is a platform stop before Hurdle, the kubeconfig or 
   const stopped = JSON.parse(await readFile(join(config.runVolume, "controller", "platform-stop.json"), "utf8"));
   assert.equal(stopped.code, "environment.platform-stopped");
   assert.match(stopped.message, /onenexus-alpha/);
-  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 1 });
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 1 });
 });
 
 test("a run config that does not name mem1 is a platform stop", async (t) => {
@@ -148,16 +148,19 @@ test("the controller writes its exit record when Hurdle or the start fails", asy
     env: {},
     createFrameworkCli: () => ({ async main() { throw new Error("boom"); } }),
   }), /boom/);
-  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { exitCode: 1 });
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 1 });
 });
 
 test("the sidecar containers stop when the controller's exit record appears", async (t) => {
   const { config } = await runnerPod(t);
   const stop = new AbortController();
+  const exit = join(config.runVolume, "controller", "exit.json");
+  // A record another pod left on a reused run volume is not this controller's.
+  await writeFile(exit, JSON.stringify({ pod: "an-earlier-job-pod", exitCode: 0 }));
   const watching = stopOnControllerExit(config, stop, { pollMs: 10 });
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(stop.signal.aborted, false);
-  await writeFile(join(config.runVolume, "controller", "exit.json"), JSON.stringify({ exitCode: 0 }));
+  await writeFile(exit, JSON.stringify({ pod: hostname(), exitCode: 0 }));
   await watching;
   assert.equal(stop.signal.aborted, true);
   // An already-aborted controller ends the watch at once.
@@ -174,7 +177,7 @@ test("a Composer that has exited makes new runs a platform stop", async (t) => {
     createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
   });
   cli.calls[0].overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
-  await writeFile(join(config.runVolume, "composer", "exited.json"), JSON.stringify({ reason: "the Composer sidecar exited" }));
+  await writeFile(join(config.runVolume, "composer", "exited.json"), JSON.stringify({ pod: hostname(), reason: "the Composer sidecar exited" }));
   await assert.rejects(environments[0].guardian.prepare({ profile: "external-guardian-http-metadata-v1" }), (error) => {
     assert.equal(error.code, "environment.platform-stopped");
     assert.match(error.message, /Composer/);
@@ -190,6 +193,38 @@ test("the controller waits for Composer's ready record before starting Hurdle", 
     runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli, composerReadyTimeoutMs: 100, pollMs: 10 }),
     /Composer did not become ready/,
   );
+  assert.equal(cli.calls.length, 0);
+});
+
+test("the controller ignores another pod's records on a reused run volume", async (t) => {
+  const { config } = await runnerPod(t);
+  const composer = join(config.runVolume, "composer");
+  await writeFile(join(composer, "ready.json"), JSON.stringify({ pod: "an-earlier-job-pod", version: "3.16.7", schemaVersion: 32 }));
+  await writeFile(join(composer, "exited.json"), JSON.stringify({ pod: "an-earlier-job-pod", reason: "old" }));
+  const cli = fakeCli();
+  await assert.rejects(
+    runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli, composerReadyTimeoutMs: 100, pollMs: 10 }),
+    /Composer did not become ready/,
+  );
+  assert.equal(cli.calls.length, 0);
+});
+
+test("a Composer start failure stops the controller at once, as a platform stop", async (t) => {
+  const { config } = await runnerPod(t);
+  const composer = join(config.runVolume, "composer");
+  await rm(join(composer, "ready.json"));
+  await writeFile(join(composer, "exited.json"), JSON.stringify({ pod: hostname(), reason: "Composer did not initialise: db_version_too_new" }));
+  const cli = fakeCli();
+  const started = Date.now();
+  await assert.rejects(
+    runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli, composerReadyTimeoutMs: 10_000, pollMs: 10 }),
+    (error) => {
+      assert.equal(error.code, "environment.platform-stopped");
+      assert.match(error.message, /db_version_too_new/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 5_000, "not the ready deadline");
   assert.equal(cli.calls.length, 0);
 });
 

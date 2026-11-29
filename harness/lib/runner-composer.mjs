@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { isIP } from "node:net";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -18,6 +18,11 @@ const execFileAsync = promisify(execFile);
 const KEYRING_UNLOCK = 'eval "$(head -c 24 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets)"';
 const GATEWAY_TOKEN = /^ccs-[A-Za-z0-9_-]{32}$/;
 const DATABASE = "nexus-composer.db";
+// The design keeps Composer's proxy on the pod's loopback.
+const LOOPBACK = new Set(["127.0.0.1", "::1"]);
+// `owner` routes the shared data folder and `isolated` a private profile;
+// `external` means another Composer owns routing and the bridge is read-only.
+const ROUTING = new Set(["owner", "isolated"]);
 
 async function writeAtomic(file, value) {
   const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
@@ -65,8 +70,10 @@ function frameReader(stdout) {
 }
 
 function validProxy(proxy) {
-  return isIP(proxy?.address ?? "") !== 0 && Number.isSafeInteger(proxy?.port) && proxy.port >= 1 && proxy.port <= 65535;
+  return LOOPBACK.has(proxy?.address) && Number.isSafeInteger(proxy?.port) && proxy.port >= 1 && proxy.port <= 65535;
 }
+
+const lostRouting = (ownership) => new Error(`Composer does not hold routing ownership (${ownership ?? "unknown"})`);
 
 // Runs for the container's life: resolves once `signal` aborts and the sidecar
 // has shut down, and rejects when any start step fails or the sidecar exits.
@@ -76,7 +83,7 @@ function validProxy(proxy) {
 export async function runComposerLauncher({
   binary, home, keyFile, endpoint, models, handoffDir, recordDir,
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
-  startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000,
+  startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
 }) {
   const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
@@ -112,7 +119,12 @@ export async function runComposerLauncher({
     const secret = randomBytes(32).toString("base64url");
     send({ type: "auth", secret });
     let ready = await step(nextFrame());
-    while (ready.type !== "ready") ready = await step(nextFrame());
+    while (ready.type !== "ready") {
+      if (ready.type === "error") throw new Error(`the Composer sidecar sent error ${ready.code ?? "unknown"}`);
+      ready = await step(nextFrame());
+    }
+    if (ready.initStatus) throw new Error(`Composer did not initialise: ${ready.initStatus.kind ?? "unknown"}`);
+    if (!ROUTING.has(ready.ownership)) throw lostRouting(ready.ownership);
 
     const invoke = async (command, body = {}) => {
       const response = await step(fetch(`${ready.url}/v1/invoke/${command}`, {
@@ -144,26 +156,40 @@ export async function runComposerLauncher({
     if (typeof token !== "string" || !GATEWAY_TOKEN.test(token)) throw new Error("Composer has no gateway token");
     clearTimeout(deadline);
     await writeAtomic(handoffPath, { token, proxy: { address: proxy.address, port: proxy.port } });
+    // The pod name scopes every record to this pod, so a record left on a
+    // reused run volume by another Job is ignored.
     await writeAtomic(join(recordDir, "ready.json"), {
-      version: ready.version, schemaVersion: ready.schemaVersion, bridgeProtocol: ready.bridgeProtocol,
+      pod, version: ready.version, schemaVersion: ready.schemaVersion, bridgeProtocol: ready.bridgeProtocol,
     });
 
-    await Promise.race([sidecarExited, aborted.catch(() => {})]);
+    // Keep reading, so the sidecar never blocks on a full stdout pipe, and stop
+    // when another Composer takes routing (the drift watcher's frame).
+    const watched = (async () => {
+      for (;;) {
+        // Closed output means the sidecar is exiting; report its exit.
+        const frame = await nextFrame().catch(() => sidecarExited);
+        if (frame.type === "ownership" && !ROUTING.has(frame.ownership)) throw lostRouting(frame.ownership);
+      }
+    })();
+    watched.catch(() => {});
+    await Promise.race([sidecarExited, watched, aborted.catch(() => {})]);
   } catch (error) {
     if (error?.name !== "AbortError" && !signal?.aborted) {
       await rm(handoffPath, { force: true }).catch(() => {});
-      await writeAtomic(join(recordDir, "exited.json"), { reason: error.message }).catch(() => {});
+      await writeAtomic(join(recordDir, "exited.json"), { pod, reason: error.message }).catch(() => {});
     }
     if (error?.name !== "AbortError") throw error;
   } finally {
     clearTimeout(deadline);
     if (sidecar.exitCode === null && sidecar.signalCode === null) {
       send({ type: "shutdown" });
-      const timer = setTimeout(() => {
-        try { process.kill(-sidecar.pid, "SIGTERM"); } catch { sidecar.kill("SIGTERM"); }
-      }, shutdownGraceMs);
+      // The shutdown frame, then SIGTERM, then SIGKILL to the process group.
+      const signalGroup = (name) => { try { process.kill(-sidecar.pid, name); } catch { sidecar.kill(name); } };
+      const term = setTimeout(() => signalGroup("SIGTERM"), shutdownGraceMs);
+      const kill = setTimeout(() => signalGroup("SIGKILL"), 2 * shutdownGraceMs);
       await exited;
-      clearTimeout(timer);
+      clearTimeout(term);
+      clearTimeout(kill);
     }
   }
 }

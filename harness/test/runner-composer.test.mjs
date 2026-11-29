@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -16,17 +16,25 @@ const SIDECAR = `
 const fs = require("node:fs"), readline = require("node:readline");
 const log = (line) => fs.appendFileSync(process.env.FAKE_SIDECAR_LOG, line + "\\n");
 log(JSON.stringify({ argv: process.argv.slice(2), telemetry: process.env.NEXUS_COMPOSER_TELEMETRY_CONSENT ?? null, composerHome: process.env.NEXUS_COMPOSER_HOME }));
+const frames = (value) => (value ? JSON.parse(value) : null);
 // xvfb-run and dbus may print plain lines; the launcher skips them.
 process.stdout.write("dbus-daemon: not a frame\\n");
 process.stdout.write(JSON.stringify({ type: "starting" }) + "\\n");
+if (process.env.FAKE_STUBBORN) process.on("SIGTERM", () => {});
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   log(line);
   const frame = JSON.parse(line);
   if (frame.type === "auth") {
     process.stdout.write(JSON.stringify({ type: "log", message: "warming" }) + "\\n");
-    process.stdout.write(JSON.stringify({ type: "ready", url: "http://127.0.0.1:47000", version: "3.16.7", schemaVersion: 32, bridgeProtocol: 1 }) + "\\n");
+    for (const early of frames(process.env.FAKE_BEFORE_READY) ?? []) process.stdout.write(JSON.stringify(early) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "ready", url: "http://127.0.0.1:47000", version: "3.16.7", schemaVersion: 32, bridgeProtocol: 1, initStatus: null, ownership: "owner", ...frames(process.env.FAKE_READY) }) + "\\n");
+    const later = frames(process.env.FAKE_AFTER_READY);
+    if (later) setTimeout(() => {
+      for (let i = 0; i < later.flood; i++) process.stdout.write(JSON.stringify({ type: "log", message: "x".repeat(200) }) + "\\n");
+      process.stdout.write(JSON.stringify(later.frame) + "\\n");
+    }, 200);
   }
-  if (frame.type === "shutdown") {
+  if (frame.type === "shutdown" && !process.env.FAKE_STUBBORN) {
     process.stdout.write(JSON.stringify({ type: "exiting" }) + "\\n");
     process.exit(0);
   }
@@ -80,7 +88,7 @@ function fakes(dirs) {
   };
 }
 
-const launcherInput = (dirs, fake, signal) => ({
+const launcherInput = (dirs, fake, signal, fakeEnv = {}) => ({
   binary: "/opt/nexus-composer/nexus-composer",
   home: dirs.home,
   keyFile: dirs.keyFile,
@@ -88,7 +96,7 @@ const launcherInput = (dirs, fake, signal) => ({
   models: [{ exposedModel: "gpt-5", upstreamModel: "upstream-gpt-5" }],
   handoffDir: dirs.handoffDir,
   recordDir: dirs.recordDir,
-  env: { PATH: process.env.PATH, FAKE_SIDECAR_LOG: dirs.sidecarLog, NEXUS_COMPOSER_TELEMETRY_CONSENT: "granted" },
+  env: { PATH: process.env.PATH, FAKE_SIDECAR_LOG: dirs.sidecarLog, NEXUS_COMPOSER_TELEMETRY_CONSENT: "granted", ...fakeEnv },
   signal,
   spawnProcess: fake.spawnProcess,
   fetch: fake.fetch,
@@ -152,7 +160,8 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
   assert.equal((await stat(handoffPath)).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(await readFile(handoffPath, "utf8")), { token: TOKEN, proxy: { address: "127.0.0.1", port: 15721 } });
   const readyText = await readFile(join(dirs.recordDir, "ready.json"), "utf8");
-  assert.deepEqual(JSON.parse(readyText), { version: "3.16.7", schemaVersion: 32, bridgeProtocol: 1 });
+  // The pod name scopes the record to this pod, so a reused run volume's stale record is ignored.
+  assert.deepEqual(JSON.parse(readyText), { pod: hostname(), version: "3.16.7", schemaVersion: 32, bridgeProtocol: 1 });
   assert.doesNotMatch(readyText, /ccs-|sk-provider-key|secret/);
 
   // Stopping the container shuts the sidecar down through its own frame.
@@ -176,6 +185,46 @@ test("a sidecar that dies after ready leaves an exit record and withdraws the ha
   assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
   const exited = JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8"));
   assert.match(exited.reason, /the Composer sidecar exited/);
+  assert.equal(exited.pod, hostname());
+});
+
+test("the launcher keeps reading frames after ready and stops when Composer loses routing ownership", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  // Far more than a pipe buffer of frames, then the drift watcher's frame.
+  const launcher = runComposerLauncher(launcherInput(dirs, fake, undefined, {
+    FAKE_AFTER_READY: JSON.stringify({ flood: 5000, frame: { type: "ownership", ownership: "external", reason: "drift" } }),
+  }));
+  await waitFor(join(dirs.recordDir, "ready.json"));
+  await assert.rejects(launcher, /routing ownership/);
+  assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
+  assert.match(JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8")).reason, /routing ownership/);
+});
+
+for (const [name, fakeEnv, message] of [
+  ["an error frame before ready", { FAKE_BEFORE_READY: JSON.stringify([{ type: "error", code: "invalid_frame" }]) }, /invalid_frame/],
+  ["a ready frame with an init error", { FAKE_READY: JSON.stringify({ initStatus: { kind: "db_version_too_new", db_version: 9999 } }) }, /db_version_too_new/],
+  ["a ready frame with external ownership", { FAKE_READY: JSON.stringify({ ownership: "external" }) }, /routing ownership/],
+]) {
+  test(`${name} fails the start at once`, async (t) => {
+    const dirs = await pod(t);
+    const fake = fakes(dirs);
+    const started = Date.now();
+    await assert.rejects(runComposerLauncher({ ...launcherInput(dirs, fake, undefined, fakeEnv), startTimeoutMs: 10_000 }), message);
+    assert.ok(Date.now() - started < 5_000, "not the start deadline");
+    assert.deepEqual(fake.invoked, []);
+    assert.ok(existsSync(join(dirs.recordDir, "exited.json")));
+  });
+}
+
+test("a sidecar that ignores the shutdown frame and SIGTERM is killed", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  const stop = new AbortController();
+  const launcher = runComposerLauncher({ ...launcherInput(dirs, fake, stop.signal, { FAKE_STUBBORN: "1" }), shutdownGraceMs: 50 });
+  await waitFor(join(dirs.recordDir, "ready.json"));
+  stop.abort();
+  await launcher;
 });
 
 test("a sidecar that never sends a frame fails within the start deadline", async (t) => {
@@ -207,6 +256,7 @@ for (const [name, override, message] of [
   ["a select that leaves another provider active", { select_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] } }, /did not select/],
   ["a proxy without a port", { start_proxy_server: { address: "127.0.0.1" } }, /proxy address/],
   ["a proxy on a non-IP address", { start_proxy_server: { address: "localhost", port: 15721 } }, /proxy address/],
+  ["a proxy off loopback", { start_proxy_server: { address: "0.0.0.0", port: 15721 } }, /proxy address/],
 ]) {
   test(`${name} stops the launcher before any handoff`, async (t) => {
     const dirs = await pod(t);

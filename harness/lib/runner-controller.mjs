@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { checkAgentReadiness as checkReadiness } from "./agent-readiness.mjs";
@@ -41,6 +41,18 @@ export async function readRunnerConfig(path) {
 
 export const recordDir = (config, container) => join(config.runVolume, container);
 
+// Every record names the pod that wrote it (the containers share the pod's
+// hostname), so a record left on a reused run volume by another Job is ignored.
+async function readRecord(file, pod) {
+  try {
+    const value = JSON.parse(await readFile(file, "utf8"));
+    return value?.pod === pod ? value : null;
+  } catch (error) {
+    if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
 async function writeJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`;
   await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -60,6 +72,8 @@ function runnerReadiness(check) {
   return async (input) => {
     const readiness = await check(input, { fetch, findHostGuardian: () => true });
     const checks = readiness.checks.map((value) => {
+      // agent-readiness.mjs words this `${provider} · ${name} verified.`; the
+      // "runner readiness" test pins the wording against the real check.
       if (value.code === "auth.verified" && value.message.startsWith("OpenAI · CODEX_API_KEY")) {
         return { status: "skip", code: "runner.composer-gateway", message: "Codex · the Composer container holds the provider key; its gateway checks it on the first model call." };
       }
@@ -76,12 +90,12 @@ const platformStop = (message) => Object.assign(new Error(message), { code: "env
 
 // The composer container writes `exited.json` when its sidecar dies; from then
 // on no run can reach a model, so a new sandbox is a platform stop.
-function composerGuardedGuardian(guardian, config) {
+function composerGuardedGuardian(guardian, config, pod) {
   const exited = join(recordDir(config, "composer"), "exited.json");
   return Object.freeze({
     ...guardian,
     async prepare(input) {
-      if (existsSync(exited)) {
+      if (await readRecord(exited, pod)) {
         throw platformStop("the runner pod's Composer container exited; the platform stopped this run, not the Agent");
       }
       return guardian.prepare(input);
@@ -91,23 +105,24 @@ function composerGuardedGuardian(guardian, config) {
 
 // The guardian and composer containers run until the controller's exit record
 // appears, so the Job completes when Hurdle does.
-export async function stopOnControllerExit(config, controller, { pollMs = 1000 } = {}) {
+export async function stopOnControllerExit(config, controller, { pollMs = 1000, pod = hostname() } = {}) {
   const exit = join(recordDir(config, "controller"), "exit.json");
   while (!controller.signal.aborted) {
-    if (existsSync(exit)) return controller.abort();
+    if (await readRecord(exit, pod)) return controller.abort();
     await delay(pollMs);
   }
 }
 
-async function waitForComposer(config, timeoutMs, pollMs) {
+// Fails as soon as the composer container records that its start failed.
+async function waitForComposer(config, timeoutMs, pollMs, pod) {
   const ready = join(recordDir(config, "composer"), "ready.json");
+  const exited = join(recordDir(config, "composer"), "exited.json");
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    try {
-      return JSON.parse(await readFile(ready, "utf8"));
-    } catch (error) {
-      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
-    }
+    const failed = await readRecord(exited, pod);
+    if (failed) throw platformStop(`Composer did not start: ${failed.reason ?? "unknown"}`);
+    const value = await readRecord(ready, pod);
+    if (value) return value;
     if (Date.now() >= deadline) throw new Error("Composer did not become ready");
     await delay(pollMs);
   }
@@ -121,22 +136,23 @@ export async function runRunnerController(config, {
   checkAgentReadiness = checkReadiness,
   composerReadyTimeoutMs = 10 * 60_000,
   pollMs = 500,
+  pod = hostname(),
 } = {}) {
   const records = recordDir(config, "controller");
   await mkdir(records, { recursive: true });
   let exitCode = 1;
   try {
     exitCode = await runHurdle(config, records, {
-      env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs,
+      env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
     });
     return exitCode;
   } finally {
-    await writeJson(join(records, "exit.json"), { exitCode });
+    await writeJson(join(records, "exit.json"), { pod, exitCode });
   }
 }
 
 async function runHurdle(config, records, {
-  env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs,
+  env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
 }) {
   try {
     assertRunnerCluster(config.row, config.cluster?.name);
@@ -148,7 +164,7 @@ async function runHurdle(config, records, {
   }
   await mkdir(dirname(config.kubeconfigPath), { recursive: true });
   await writeRunnerKubeconfig(config.kubeconfigPath, config.cluster);
-  await waitForComposer(config, composerReadyTimeoutMs, pollMs);
+  await waitForComposer(config, composerReadyTimeoutMs, pollMs, pod);
 
   const runtimePath = join(records, "runtime.json");
   await writeJson(runtimePath, {
@@ -161,6 +177,7 @@ async function runHurdle(config, records, {
   const guardian = composerGuardedGuardian(
     createRunnerGuardianController({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") }),
     config,
+    pod,
   );
   const cli = createFrameworkCli({
     env: { ...base, [RUNNER_TOKEN_ENV]: TOKEN_STAND_IN, CODEX_API_KEY: AGENT_KEY_STAND_IN },
