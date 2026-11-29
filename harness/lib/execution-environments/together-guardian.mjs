@@ -36,7 +36,7 @@ import { togetherUsesLocalControlPlane } from "../together-api-url.mjs";
 export const TOGETHER_WORKLOAD_BRIDGE_PORT = 18083;
 const PRODUCER = "together-host-guardian";
 
-function workloadEnvironment(hosts) {
+export function workloadEnvironment(hosts) {
   return {
     ...workloadProxyEnvironment(hosts),
     GIT_SSL_CAINFO: CA_BUNDLE_PATH,
@@ -63,7 +63,7 @@ export function togetherApplicationHost(agentUrl, port) {
   return url.host;
 }
 
-function freeLoopbackPort() {
+export function freeLoopbackPort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", reject);
@@ -74,7 +74,7 @@ function freeLoopbackPort() {
   });
 }
 
-async function waitForLocalPort(port, child, signal) {
+export async function waitForLocalPort(port, child, signal) {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw Object.assign(new Error("cancelled"), { name: "AbortError" });
@@ -92,8 +92,8 @@ async function waitForLocalPort(port, child, signal) {
 
 // The Guardian stops on its own this long after its sandbox's lifetime ends,
 // leaving time to drain and seal its journal.
-const LIFETIME_GRACE_MS = 10 * 60_000;
-const DEFAULT_LIFETIME_MS = 60 * 60_000;
+export const LIFETIME_GRACE_MS = 10 * 60_000;
+export const DEFAULT_LIFETIME_MS = 60 * 60_000;
 // The longest sandbox lifetime any environment may select (Kubernetes' cap).
 export const MAX_SANDBOX_LIFETIME_MS = 26 * 60 * 60_000;
 // A Guardian stops by its lifetime plus the grace. The hour's margin covers
@@ -121,7 +121,7 @@ export async function sweepStaleGuardianDirectories(root = tmpdir(), { now = Dat
   }
 }
 
-async function stopLocalProcess(child) {
+export async function stopLocalProcess(child) {
   if (!child) return;
   const exited = new Promise((resolve) => child.once("exit", resolve));
   // Checked after subscribing, so an exit in between cannot be missed.
@@ -134,7 +134,7 @@ async function stopLocalProcess(child) {
 
 // The control endpoint is served by the proxy itself as a plain-HTTP proxy
 // request, exactly as the in-VM Guardian is controlled.
-function controlState(port, token, action) {
+export function controlState(port, token, action) {
   return new Promise((resolve, reject) => {
     const request = http.request({
       host: "127.0.0.1",
@@ -159,7 +159,7 @@ function controlState(port, token, action) {
   });
 }
 
-async function readCaCertificate(path) {
+export async function readCaCertificate(path) {
   let lastError;
   for (let attempt = 0; attempt < 50; attempt += 1) {
     try {

@@ -516,6 +516,33 @@ test("an API refusal surfaces its status without the token", async (t) => {
   assert.throws(() => createKubernetesProvider({ token: " " }), /requires an API token/);
 });
 
+test("a projected token file is read again for every call, so a rotated token is used", async (t) => {
+  const cluster = await fakeCluster(t);
+  const reads = [];
+  let current = API_TOKEN;
+  const pods = provider(cluster, {
+    token: undefined,
+    tokenFile: "/var/run/secrets/hurdle/token",
+    readToken: async (path) => { reads.push(path); return `${current}\n`; },
+  });
+  const resource = await pods.acquire(acquireOptions(cluster));
+  t.after(() => resource.close());
+  const afterAcquire = reads.length;
+  // The create, at least one status read and the port-forward each read it.
+  assert.ok(afterAcquire >= 3);
+  assert.ok(reads.every((path) => path === "/var/run/secrets/hurdle/token"));
+  // A rotated token that the cluster refuses shows the file is read anew: the
+  // status read is refused rather than answered.
+  current = "rotated-but-refused";
+  assert.equal(await pods.isDisposed(resource), false);
+  assert.ok(reads.length > afterAcquire);
+  current = API_TOKEN;
+  await pods.dispose(resource);
+  assert.equal(cluster.pods.size, 0);
+  assert.throws(() => createKubernetesProvider({}), /exactly one of token or tokenFile/);
+  assert.throws(() => createKubernetesProvider({ token: API_TOKEN, tokenFile: "/t" }), /exactly one of token or tokenFile/);
+});
+
 test("the API server's CA is read from caFile for every call", async (t) => {
   const cluster = await fakeCluster(t);
   const read = [];

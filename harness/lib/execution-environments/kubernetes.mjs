@@ -127,10 +127,11 @@ const delay = (ms, signal) => new Promise((resolve, reject) => {
 
 // One API call. The status is what callers act on; bodies are read only as
 // JSON objects the API server wrote, and never shown.
-function apiRequest({ apiServer, token, ca }, method, path, body, signal, timeoutMs = API_TIMEOUT_MS) {
+async function apiRequest({ apiServer, bearer, ca }, method, path, body, signal, timeoutMs = API_TIMEOUT_MS) {
   const url = new URL(path, apiServer);
   const transport = url.protocol === "https:" ? https : http;
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+  const token = await bearer();
   return new Promise((resolve, reject) => {
     const request = transport.request(url, {
       method,
@@ -288,14 +289,15 @@ class PortForwardStream extends Duplex {
   unref() { return this; }
 }
 
-function openPortForward(api, namespace, name, signal) {
+async function openPortForward(api, namespace, name, signal) {
   const WebSocket = createRequire(import.meta.url)("ws");
   const base = new URL(api.apiServer);
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
   const url = new URL(`/api/v1/namespaces/${namespace}/pods/${name}/portforward?ports=${SANDBOX_PORT}`, base);
+  const token = await api.bearer();
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url, ["v4.channel.k8s.io"], {
-      headers: { Authorization: `Bearer ${api.token}` },
+      headers: { Authorization: `Bearer ${token}` },
       ...(api.ca ? { ca: api.ca } : {}),
       perMessageDeflate: false,
       maxPayload: MAX_FRAME_BYTES + 1,
@@ -342,6 +344,9 @@ function openSandboxSocket(stream, controlToken, caCertificate, signal) {
 
 export function createKubernetesProvider({
   token,
+  // A projected ServiceAccount token, read again for every call because the
+  // kubelet rotates it in place.
+  tokenFile,
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
   pollMs = POLL_MS,
   deleteConfirmMs = DELETE_CONFIRM_MS,
@@ -349,13 +354,25 @@ export function createKubernetesProvider({
   // as stopped by the platform.
   reconnectWindowMs = RECONNECT_WINDOW_MS,
   readCa = (path) => readFile(path, "utf8"),
+  readToken = (path) => readFile(path, "utf8"),
   taskRoot,
   artifactRoot,
 } = {}) {
-  if (typeof token !== "string" || !token.trim())
+  const hasToken = typeof token === "string" && token.trim() !== "";
+  const hasFile = typeof tokenFile === "string" && tokenFile !== "";
+  if (token !== undefined && !hasToken && !hasFile)
     throw new TypeError("Kubernetes provider requires an API token");
+  if (hasToken === hasFile)
+    throw new TypeError("Kubernetes provider requires exactly one of token or tokenFile");
+  const bearer = hasFile
+    ? async () => {
+      const value = (await readToken(tokenFile)).trim();
+      if (!value) throw new Error("Kubernetes token file is empty");
+      return value;
+    }
+    : async () => token;
   const apiFor = async ({ apiServer, caFile }) => ({
-    apiServer, token, ca: caFile ? await readCa(caFile) : null,
+    apiServer, bearer, ca: caFile ? await readCa(caFile) : null,
   });
   const timeoutError = (ms) => Object.assign(
     new Error(`Kubernetes did not start a sandbox within ${Math.round(ms / 1000)}s`), { code: "sandbox_connection_timeout" });
@@ -517,6 +534,7 @@ function validProvider(provider) {
 // `settings` are the Runtime Profile's; `provider` replaces the pod provider.
 export function createKubernetesExecutionEnvironment({
   token,
+  tokenFile,
   settings,
   provider: fixedProvider = null,
   ...options
@@ -527,7 +545,7 @@ export function createKubernetesExecutionEnvironment({
     ...options,
     id: "kubernetes",
     label: "Kubernetes",
-    provider: fixedProvider ?? createKubernetesProvider({ token }),
+    provider: fixedProvider ?? createKubernetesProvider(tokenFile ? { tokenFile } : { token }),
     metadataSupported: !fixedProvider || typeof fixedProvider.collectWorkspaceArtifactMetadata === "function",
     normalize: normalizeKubernetesSettings,
     defaults: settings,
