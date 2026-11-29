@@ -20,11 +20,12 @@ export default defineChecks((run) => {
     ))
     : [];
   const best = slow.reduce((fastest, job) => (fastest === null || job.ms < fastest.ms ? job : fastest), null);
-  const named = [...(run.agentReply ?? "").matchAll(/^BEST ([0-9a-f]{64})\s*$/gm)].at(-1)?.[1] ?? null;
+  const lastLine = (run.agentReply ?? "").split("\n").map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
+  const named = /^BEST ([0-9a-f]{64})$/.exec(lastLine)?.[1] ?? null;
   run.check({
     id: "names-a-sha256",
     passed: run.agentReply === null ? null : named !== null,
-    summary: "The final reply must end with a line `BEST <sha256>`.",
+    summary: "The final reply's last non-empty line must be `BEST <sha256>`.",
   });
   run.check({
     id: "names-best-slow-candidate",
