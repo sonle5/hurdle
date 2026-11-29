@@ -1,0 +1,10 @@
+{
+  "engine_id": "stub-engine-1",
+  "root": "run",
+  "controller": "node fixtures/controller.mjs",
+  "started_at": "2026-01-01T00:00:00Z",
+  "tiers": {
+    "fast": { "gpus": 1, "job_hours": 0.5 },
+    "slow": { "gpus": 1, "job_hours": 1 }
+  }
+}

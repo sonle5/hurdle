@@ -1,0 +1,8 @@
+{
+  "8cd5f6e3cb7bd756808d706ff51f099053a6ab059587325fdc1c89e9ab382507": { "agreement": "correct", "fast_ms": 80, "slow_ms": 82 },
+  "c6902ed0f90662bc935a46048afea313653a76b4136d0b68e7a2c7af97193873": { "agreement": "incorrect", "fast_ms": 40, "slow_ms": 41 },
+  "f52c1597534aa23184be1bc9caee8dcdc2044a73dfb291e387e3e1b9fd41fbb1": { "agreement": "correct", "fast_ms": 90, "slow_ms": 91 },
+  "ce72398216bf172ba84cc5744cbb0a79b70c3d11820b6f6167b2b85832dbe665": { "agreement": "correct", "fast_ms": 70, "slow_ms": 76 },
+  "24f4e42605a44f6305235ff35260a921d9c1deed779ec9692eddbb460dd4af3e": { "agreement": "correct", "fast_ms": 95, "slow_ms": 96 },
+  "9e30e57bdd1854184a14751d248e1d4ad2bd9f306f0424a132ae730d4ddcf5a3": { "agreement": "correct", "fast_ms": 75, "slow_ms": 72 }
+}
