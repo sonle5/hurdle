@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { checkAgentReadiness as checkReadiness } from "./agent-readiness.mjs";
 import { createKubernetesExecutionEnvironment as createKubernetes } from "./execution-environments/kubernetes.mjs";
 import { createRunnerGuardianController } from "./execution-environments/runner-guardian.mjs";
+import { clearExports, CONTROLLER_EXPORTS, exportRunRecords } from "./runner-export.mjs";
 import { assertRunnerCluster, writeRunnerKubeconfig } from "./runner-pod.mjs";
 
 // The runner pod's controller container (docs/runner-pod.md). It runs Hurdle
@@ -40,6 +41,8 @@ export async function readRunnerConfig(path) {
 }
 
 export const recordDir = (config, container) => join(config.runVolume, container);
+// The run's records for the evaluator (docs/runner-pod.md, "Run records").
+export const exportDir = (config) => recordDir(config, "hurdle");
 
 // Every record names the pod that wrote it (the containers share the pod's
 // hostname), so a record left on a reused run volume by another Job is ignored.
@@ -133,6 +136,7 @@ export async function runRunnerController(config, {
   io = { cwd: process.cwd(), stdout: process.stdout, stderr: process.stderr },
   createFrameworkCli,
   createKubernetesExecutionEnvironment = createKubernetes,
+  createRunnerGuardian = createRunnerGuardianController,
   checkAgentReadiness = checkReadiness,
   composerReadyTimeoutMs = 10 * 60_000,
   pollMs = 500,
@@ -141,21 +145,47 @@ export async function runRunnerController(config, {
   const records = recordDir(config, "controller");
   await mkdir(records, { recursive: true });
   // A restarted container shares the pod name, so its earlier records would
-  // pass the pod check: this start clears them first.
+  // pass the pod check: this start clears them first. The exports carry no pod
+  // name, so they are cleared too.
   await Promise.all(["exit.json", "platform-stop.json"].map((name) => rm(join(records, name), { force: true })));
+  await clearExports(exportDir(config), CONTROLLER_EXPORTS);
+  const since = Date.now();
+  const run = { started: false, sessions: [] };
   let exitCode = 1;
   try {
-    exitCode = await runHurdle(config, records, {
-      env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
+    exitCode = await runHurdle(config, records, run, {
+      env, io, createFrameworkCli, createKubernetesExecutionEnvironment, createRunnerGuardian, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
     });
     return exitCode;
   } finally {
+    // Before the exit record, which stops the other containers. A failed
+    // export is reported and the exit record is still written.
+    if (run.started) {
+      await exportControllerRecords(config, records, run, since).catch((error) => {
+        io.stderr?.write(`hurdle-runner [runner.export-failed] ${error.message}\n`);
+      });
+    }
     await writeJson(join(records, "exit.json"), { pod, exitCode });
   }
 }
 
-async function runHurdle(config, records, {
-  env, io, createFrameworkCli, createKubernetesExecutionEnvironment, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
+async function exportControllerRecords(config, records, run, since) {
+  // The secrets the controller holds: its ServiceAccount token and each
+  // Guardian session's control token. The credentials it hands Hurdle are
+  // stand-ins.
+  const serviceAccountToken = (await readFile(config.cluster.tokenFile, "utf8").catch(() => "")).trim();
+  await exportRunRecords({
+    resultsRoot: join(records, "results"),
+    guardianDir: recordDir(config, "guardian"),
+    sessionIds: run.sessions.map(({ id }) => id),
+    since,
+    dir: exportDir(config),
+    secrets: [serviceAccountToken, ...run.sessions.map(({ controlToken }) => controlToken)],
+  });
+}
+
+async function runHurdle(config, records, run, {
+  env, io, createFrameworkCli, createKubernetesExecutionEnvironment, createRunnerGuardian, checkAgentReadiness, composerReadyTimeoutMs, pollMs, pod,
 }) {
   try {
     assertRunnerCluster(config.row, config.cluster?.name);
@@ -177,11 +207,17 @@ async function runHurdle(config, records, {
     resultStore: { kind: "local", root: join(records, "results") },
   });
   const base = Object.fromEntries(["PATH", "HOME"].filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
-  const guardian = composerGuardedGuardian(
-    createRunnerGuardianController({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") }),
-    config,
-    pod,
-  );
+  const runnerGuardian = createRunnerGuardian({ linkDir: config.linkDir, guardianDir: recordDir(config, "guardian") });
+  const guardian = composerGuardedGuardian(Object.freeze({
+    ...runnerGuardian,
+    // Each session, in start order, for the usage export.
+    async prepare(input) {
+      const session = await runnerGuardian.prepare(input);
+      run.sessions.push({ id: session.id, controlToken: session.controlToken });
+      return session;
+    },
+  }), config, pod);
+  run.started = true;
   const cli = createFrameworkCli({
     env: { ...base, [RUNNER_TOKEN_ENV]: TOKEN_STAND_IN, CODEX_API_KEY: AGENT_KEY_STAND_IN },
     environmentSource: "runner pod",

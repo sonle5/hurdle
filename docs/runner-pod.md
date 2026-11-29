@@ -7,9 +7,9 @@ record to one run volume.
 
 | Container | Entrypoint | Holds | Writes |
 | --- | --- | --- | --- |
-| controller | `harness/bin/runner-controller.mjs` | projected ServiceAccount token, kubeconfig, `guardian-link` (rw) | `<runVolume>/controller` |
+| controller | `harness/bin/runner-controller.mjs` | projected ServiceAccount token, kubeconfig, `guardian-link` (rw) | `<runVolume>/controller`, `<runVolume>/hurdle` (three exports) |
 | guardian | `harness/bin/runner-guardian.mjs` | `composer-handoff` (ro), `guardian-link` (ro), mitmdump | `<runVolume>/guardian/<run>` |
-| composer | `harness/bin/runner-composer.mjs` | provider key Secret, `composer-handoff` (rw) | `<runVolume>/composer` |
+| composer | `harness/bin/runner-composer.mjs` | provider key Secret, `composer-handoff` (rw) | `<runVolume>/composer`, `<runVolume>/hurdle/composer-usage.jsonl` |
 
 The pod sets `automountServiceAccountToken: false` and does not set
 `shareProcessNamespace`. The controller's token is a projected volume; the pod
@@ -110,6 +110,57 @@ A controller that is SIGKILLed or OOM-killed writes no exit record, and the
 other containers keep running. The Job's `activeDeadlineSeconds` bounds that
 case; the pod spec must set it.
 
+## Run records
+
+nexus-compiler's evaluator copies `<runVolume>/hurdle` into `RUN_DIR/hurdle`
+and scores the run from it. The directory is 0700 and every file 0600, written
+whole (a sibling, then a rename).
+
+| File | Writer | Source |
+| --- | --- | --- |
+| `engine-calls.jsonl` | controller | each complete Run's `engine-calls` lifecycle evidence |
+| `transcript.jsonl` | controller | each complete Run's transcript evidence (the Agent's JSONL transcript) |
+| `model-usage.jsonl` | controller | each Guardian session's `model-usage.jsonl` |
+| `composer-usage.jsonl` | composer | Composer's `proxy_request_logs` rows (build contract §3) |
+
+The controller writes its three files after Hurdle returns or throws, and
+before the exit record, which stops the other containers. Each file is the
+source records' lines, unchanged and concatenated:
+
+- `engine-calls.jsonl` and `transcript.jsonl`: the complete Runs in the local
+  Result Store that this controller start created, oldest first. A Run created
+  earlier is another Job's, left on a reused run volume. A Suite run with one
+  Task has one Run.
+- `model-usage.jsonl`: each Guardian session's usage log, in the order the
+  controller started the sessions. A session that made no model call has no
+  log and adds nothing. Each line keeps its own `run_tokens_total`, so the
+  evaluator's "last line" is the last session's count.
+
+A platform stop starts no run and exports nothing. A failed export is logged
+as `runner.export-failed` and the exit record is still written.
+
+The composer container writes `composer-usage.jsonl` after its sidecar has
+shut down on the exit record, so every request Composer logged is in its
+database. It reads `proxy_request_logs` with `sqlite3 -readonly -json`, keeps
+the rows created since the launcher started, and writes each as the v1
+contract row: `v`, `request_id`, `session_id`, `created_at` (ISO 8601),
+`provider` (Composer's provider name, else the gateway provider's display
+name), `model`, the four token counts, `total_cost_usd` (a number) and
+`status_code`. Nothing else in the row is exported. The pod's Composer serves
+one run, so the rows are one proxy session; the evaluator refuses rows of more
+than one session. A launcher that never got the gateway token exports nothing.
+
+Every start clears its own exports first: the files carry no pod name, so a
+restarted container or a reused run volume could otherwise pass an earlier
+run's records as this run's.
+
+No export holds a secret. The controller redacts its ServiceAccount token and
+every Guardian session's control token; the composer container redacts the
+provider key and the gateway token. Redaction is Hurdle's evidence redaction
+(`<REDACTED>`, also for an 8-character prefix and the JSON-escaped form), so a
+line without a secret is copied unchanged. The transcript and engine calls are
+already redacted when Hurdle stores them.
+
 ## Run config
 
 All three entrypoints take the same JSON file, as their first argument or
@@ -169,11 +220,7 @@ These parts are tested with fakes only:
 
 - the runner image, and the pod spec and RBAC (a platform repository change);
 - the Composer x64 sidecar, its keyring and Xvfb under `dbus-run-session`, and
-  the `sqlite3` token read against a real database;
+  the `sqlite3` token and usage reads against a real database;
 - `kubectl exec` through the written kubeconfig and a rotating projected token;
 - a real mitmdump with `generic_guardian.py` in the guardian container,
   forwarding to Composer's proxy.
-
-Not built yet: the `composer-usage.jsonl` export of Composer's
-`proxy_request_logs` (build contract §3). The Guardian's usage log is the only
-usage record for now.

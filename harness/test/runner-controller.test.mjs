@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import test from "node:test";
 
 import { checkAgentReadiness } from "../lib/agent-readiness.mjs";
 import { readRunnerConfig, runRunnerController, RUNNER_TOKEN_ENV, stopOnControllerExit } from "../lib/runner-controller.mjs";
+import { canonicalRunRecordV3Fixture } from "./helpers/canonical-run-record-v3.mjs";
 
 const IMAGE = `registry.example.com/hurdle-sandbox@sha256:${"0".repeat(64)}`;
 
@@ -157,15 +159,164 @@ test("a restarted controller clears its own earlier records before Hurdle starts
   // Same pod name: a container restart, which the pod check cannot tell apart.
   await writeFile(join(records, "exit.json"), JSON.stringify({ pod: hostname(), exitCode: 0 }));
   await writeFile(join(records, "platform-stop.json"), JSON.stringify({ code: "environment.platform-stopped", message: "earlier" }));
+  // Exports carry no pod name, so an earlier Job's would pass for this run's.
+  const exported = join(config.runVolume, "hurdle");
+  await mkdir(exported);
+  const earlier = ["engine-calls.jsonl", "model-usage.jsonl", "transcript.jsonl"];
+  await Promise.all(earlier.map((name) => writeFile(join(exported, name), "{\"earlier\":true}\n")));
   const seen = [];
   await runRunnerController(config, {
     env: {},
     createFrameworkCli: () => ({ async main() {
       seen.push(existsSync(join(records, "exit.json")), existsSync(join(records, "platform-stop.json")));
+      seen.push(...earlier.map((name) => existsSync(join(exported, name))));
       return 0;
     } }),
   });
-  assert.deepEqual(seen, [false, false], "the sidecars would stop on the earlier exit record");
+  assert.deepEqual(seen, [false, false, false, false, false], "the sidecars would stop on the earlier exit record");
+});
+
+const RUN_EARLIER_JOB = "run_00000000-0000-4000-8000-000000000000";
+const RUN_FIRST = "run_11111111-1111-4111-8111-111111111111";
+const RUN_SECOND = "run_22222222-2222-4222-8222-222222222222";
+
+// One complete Run in the Local Result Store, with its transcript and engine
+// calls as stored evidence, as run-engine.mjs writes them.
+async function seedRun(root, { id, createdAt, transcript, engineCalls }) {
+  const fixture = canonicalRunRecordV3Fixture();
+  const runRoot = join(root, "runs", id);
+  await mkdir(join(runRoot, "revisions"), { recursive: true });
+  await mkdir(join(runRoot, "blobs"));
+  const complete = fixture.history.at(-1);
+  const blob = async (text, base) => {
+    const bytes = Buffer.from(text);
+    const key = createHash("sha256").update(bytes).digest("hex");
+    await writeFile(join(runRoot, "blobs", key), bytes);
+    return { ...base, runId: id, key, sizeBytes: bytes.length, sha256: `sha256:${key}` };
+  };
+  const transcriptReference = complete.evidence.transcript;
+  complete.evidence.transcript = await blob(transcript, transcriptReference);
+  complete.evidence.lifecycle = {
+    "engine-calls": await blob(engineCalls, { ...transcriptReference, provenance: "controller_engine_bridge", producer: "controller" }),
+  };
+  for (const [revision, record] of fixture.history.entries()) {
+    Object.assign(record, { id, createdAt });
+    record.invocation.rootRunId = id;
+    await writeFile(join(runRoot, "revisions", `${String(revision).padStart(6, "0")}.json`), JSON.stringify(record));
+  }
+}
+
+// The runner Guardian's controller side, without a guardian container: each
+// prepare returns the next session, as createRunnerGuardianController does.
+function fakeGuardian(ids) {
+  const sessions = ids.map((id) => ({ id, controlToken: `control-${id.slice(0, 6)}-${"k".repeat(24)}` }));
+  let next = 0;
+  return {
+    sessions,
+    create: () => ({ async prepare() { return sessions[next++]; }, async attach() {}, async seal() {}, async close() {} }),
+  };
+}
+
+const usageLine = (fields) => `${JSON.stringify({ kind: "model-usage", v: 1, host: "api.openai.com", status: 200, ...fields })}\n`;
+
+test("the controller exports the run's engine calls, Guardian usage and transcript to <runVolume>/hurdle", async (t) => {
+  const { config } = await runnerPod(t);
+  const serviceAccountToken = "eyJrunner-sa-token-0123456789abcdef";
+  await writeFile(config.cluster.tokenFile, `${serviceAccountToken}\n`);
+  const results = join(config.runVolume, "controller", "results");
+  const guardianDir = join(config.runVolume, "guardian");
+  // An earlier Job's run and Guardian session on a reused run volume are not this run's.
+  await seedRun(results, { id: RUN_EARLIER_JOB, createdAt: "2020-01-01T00:00:00.000Z", transcript: "{\"earlier\":1}\n", engineCalls: "{\"earlier\":1}\n" });
+  await mkdir(join(guardianDir, "f".repeat(32)));
+  await writeFile(join(guardianDir, "f".repeat(32), "model-usage.jsonl"), usageLine({ earlier: true }));
+
+  // Prepared second-id-first, so the session order is not the directory order.
+  const guardian = fakeGuardian(["b".repeat(32), "a".repeat(32), "c".repeat(32)]);
+  const [first, second] = guardian.sessions;
+  const first1 = usageLine({ at: "2026-11-29T10:00:01Z", run_tokens_total: 100, request_id: "req-1" });
+  const first2 = usageLine({ at: "2026-11-29T10:00:02Z", run_tokens_total: 250, request_id: "req-2" });
+  // The source records carry the controller's secrets: the pod's ServiceAccount
+  // token and a Guardian session's control token.
+  const leaking = usageLine({ at: "2026-11-29T10:00:03Z", run_tokens_total: 300, request_id: first.controlToken, note: serviceAccountToken });
+  const transcript1 = "{\"type\":\"turn\",\"n\":1}\n";
+  const transcript2 = `{"type":"turn","n":2,"text":"${second.controlToken}"}\n`;
+  const calls1 = "{\"v\":1,\"seq\":0,\"verb\":\"submit\"}\n";
+  const calls2 = "{\"v\":1,\"seq\":0,\"verb\":\"status\"}\n";
+
+  const environments = [];
+  const exitCode = await runRunnerController(config, {
+    env: {},
+    createRunnerGuardian: guardian.create,
+    createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
+    createFrameworkCli: (overrides) => ({ async main() {
+      overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
+      const [{ guardian: runGuardian }] = environments;
+      const sessions = [await runGuardian.prepare({}), await runGuardian.prepare({}), await runGuardian.prepare({})];
+      assert.deepEqual(sessions.map(({ id }) => id), guardian.sessions.map(({ id }) => id));
+      for (const [session, text] of [[first, first1 + first2], [second, leaking]]) {
+        await mkdir(join(guardianDir, session.id));
+        await writeFile(join(guardianDir, session.id, "model-usage.jsonl"), text);
+      }
+      // The third session made no model call, so it has no usage log.
+      await mkdir(join(guardianDir, guardian.sessions[2].id));
+      await seedRun(results, { id: RUN_SECOND, createdAt: new Date(Date.now() + 1000).toISOString(), transcript: transcript2, engineCalls: calls2 });
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: transcript1, engineCalls: calls1 });
+      return 0;
+    } }),
+  });
+  assert.equal(exitCode, 0);
+
+  const exported = join(config.runVolume, "hurdle");
+  assert.equal((await stat(exported)).mode & 0o777, 0o700);
+  const read = async (name) => {
+    assert.equal((await stat(join(exported, name))).mode & 0o777, 0o600, name);
+    return readFile(join(exported, name), "utf8");
+  };
+  // This Job's runs in creation order; the lines unchanged.
+  assert.equal(await read("engine-calls.jsonl"), calls1 + calls2);
+  // Every Guardian session's usage log, concatenated in the order the
+  // controller started the sessions.
+  const usage = await read("model-usage.jsonl");
+  assert.equal(usage.split("\n").length, 4);
+  assert.ok(usage.startsWith(first1 + first2), usage);
+  const transcript = await read("transcript.jsonl");
+  assert.ok(transcript.startsWith(transcript1), transcript);
+  assert.doesNotMatch(usage + transcript, /earlier/);
+
+  // No secret the controller holds reaches an export; the rest of the line is unchanged.
+  for (const text of [usage, transcript]) {
+    for (const secret of [serviceAccountToken, first.controlToken, second.controlToken]) {
+      assert.equal(text.includes(secret), false, `a secret leaked: ${text}`);
+      assert.equal(text.includes(secret.slice(0, 8)), false, `a secret's prefix leaked: ${text}`);
+    }
+  }
+  assert.deepEqual(JSON.parse(usage.split("\n")[2]), { ...JSON.parse(leaking), request_id: "<REDACTED>", note: "<REDACTED>" });
+  assert.deepEqual(JSON.parse(transcript.split("\n")[1]), { type: "turn", n: 2, text: "<REDACTED>" });
+  assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 0 });
+});
+
+test("the controller exports the records before its exit record stops the sidecars", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  const exit = join(config.runVolume, "controller", "exit.json");
+  const exported = join(config.runVolume, "hurdle", "engine-calls.jsonl");
+  await assert.rejects(runRunnerController(config, {
+    env: {},
+    createFrameworkCli: () => ({ async main() {
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: "{}\n", engineCalls: "{\"v\":1}\n" });
+      throw new Error("Hurdle failed after its run");
+    } }),
+  }), /Hurdle failed after its run/);
+  // The Composer container finishes the export when it sees the exit record.
+  assert.ok((await stat(exported)).mtimeMs <= (await stat(exit)).mtimeMs);
+  assert.equal(await readFile(exported, "utf8"), "{\"v\":1}\n");
+});
+
+test("a platform stop exports nothing: no run started", async (t) => {
+  const { config } = await runnerPod(t, { row: { chip: "mi350x" } });
+  const cli = fakeCli();
+  assert.equal(await runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli }), 1);
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
 });
 
 test("the sidecar containers stop when the controller's exit record appears", async (t) => {

@@ -327,3 +327,58 @@ process.stdout.write(${JSON.stringify(`${TOKEN}\n`)});
     "-readonly", database, "SELECT value FROM settings WHERE key = 'claude_desktop_gateway_token'",
   ]);
 });
+
+// Composer's proxy_request_logs as `sqlite3 -json` prints them: created_at in
+// unix seconds and total_cost_usd as text.
+const usageRows = (extra = {}) => [
+  { request_id: "req-1", session_id: "s1", created_at: 1796032805, provider: "Hurdle runner", model: "gpt-5", input_tokens: 1200, output_tokens: 300, cache_read_tokens: 64, cache_creation_tokens: null, total_cost_usd: "0.0125", status_code: 200, ...extra },
+  { request_id: "req-2", session_id: "s1", created_at: 1796032806, provider: "Hurdle runner", model: "gpt-5", input_tokens: 800, output_tokens: 100, cache_read_tokens: 0, cache_creation_tokens: 32, total_cost_usd: "0.0075", status_code: 200 },
+];
+
+async function usageClient(dirs, rows) {
+  await mkdir(join(dirs.home, ".nexus-composer"));
+  await writeFile(join(dirs.home, ".nexus-composer", "nexus-composer.db"), "");
+  const client = join(dirs.root, "sqlite3");
+  await writeFile(client, `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(join(dirs.root, "sqlite3.argv"))}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(${JSON.stringify(rows.length ? JSON.stringify(rows) : "")});
+`, { mode: 0o755 });
+  return client;
+}
+
+test("a stopped launcher exports Composer's usage rows for the run as composer-usage.jsonl", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  const exportDir = join(dirs.root, "run", "hurdle");
+  // An earlier Job's export on a reused run volume.
+  await mkdir(exportDir);
+  await writeFile(join(exportDir, "composer-usage.jsonl"), "{\"earlier\":true}\n");
+  // A row carrying the gateway token and the provider key, as a leak would.
+  const sqlite3 = await usageClient(dirs, usageRows({ model: `gpt-5 ${TOKEN}`, session_id: "sk-provider-key" }));
+  const stop = new AbortController();
+  const started = Date.now();
+  const launcher = runComposerLauncher({ ...launcherInput(dirs, fake, stop.signal), exportDir, sqlite3 });
+  t.after(() => { stop.abort(); return launcher.catch(() => {}); });
+  await waitFor(join(dirs.recordDir, "ready.json"));
+  assert.equal(existsSync(join(exportDir, "composer-usage.jsonl")), false, "an earlier Job's rows are cleared at start");
+  stop.abort();
+  await launcher;
+
+  const argv = JSON.parse(await readFile(join(dirs.root, "sqlite3.argv"), "utf8"));
+  assert.deepEqual(argv.slice(0, 3), ["-readonly", "-json", join(dirs.home, ".nexus-composer", "nexus-composer.db")]);
+  assert.match(argv[3], /FROM proxy_request_logs/);
+  // The run window starts when the launcher did.
+  const since = Number(argv[3].match(/created_at >= (\d+)/)[1]);
+  assert.ok(Math.abs(since - Math.floor(started / 1000)) <= 1, argv[3]);
+
+  const file = join(exportDir, "composer-usage.jsonl");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const text = await readFile(file, "utf8");
+  assert.doesNotMatch(text, /ccs-|sk-provider/);
+  const rows = text.trim().split("\n").map((line) => JSON.parse(line));
+  // Exactly the v1 contract row the evaluator accepts (build contract §3).
+  assert.deepEqual(rows, [
+    { v: 1, request_id: "req-1", session_id: "<REDACTED>", created_at: "2026-11-30T10:00:05.000Z", provider: "Hurdle runner", model: "gpt-5 <REDACTED>", input_tokens: 1200, output_tokens: 300, cache_read_tokens: 64, cache_creation_tokens: 0, total_cost_usd: 0.0125, status_code: 200 },
+    { v: 1, request_id: "req-2", session_id: "s1", created_at: "2026-11-30T10:00:06.000Z", provider: "Hurdle runner", model: "gpt-5", input_tokens: 800, output_tokens: 100, cache_read_tokens: 0, cache_creation_tokens: 32, total_cost_usd: 0.0075, status_code: 200 },
+  ]);
+});
