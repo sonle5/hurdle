@@ -157,6 +157,26 @@ test("remote readiness diagnoses account failures and blocks unconfigured stores
   }
 });
 
+test("Kubernetes readiness needs the named API token and the host Guardian, and creates no pod", async () => {
+  const runtimeProfile = { environment: { kind: "kubernetes", tokenEnv: "K8S_TOKEN" }, resultStore: { kind: "local" } };
+  const check = (env, guardian) => checkAgentReadiness({ ...input({ CLAUDE_CODE_OAUTH_TOKEN: "token", ...env }), runtimeProfile }, {
+    probeCli() { assert.fail("Local executable does not establish sandbox readiness"); },
+    fetch() { assert.fail("Readiness does not call the cluster"); },
+    findHostGuardian: () => guardian,
+  });
+  const ready = await check({ K8S_TOKEN: "cluster-secret" }, {});
+  assert.equal(ready.ok, true);
+  assert.equal(ready.checks.find(value => value.code === "runtime.kubernetes").status, "skip");
+  assert.equal(ready.checks.find(value => value.code === "runtime.host-guardian").status, "pass");
+  assert.equal(ready.checks.find(value => value.code === "agent.remote-unverified").message,
+    "Claude Code runs inside the Kubernetes sandbox; no local CLI installation needed.");
+  assert.doesNotMatch(JSON.stringify(ready), /cluster-secret/);
+  const missing = await check({}, null);
+  assert.equal(missing.ok, false);
+  assert.match(missing.checks.find(value => value.code === "runtime.kubernetes").message, /K8S_TOKEN is missing/);
+  assert.equal(missing.checks.find(value => value.code === "runtime.host-guardian").status, "fail");
+});
+
 test("Local Codex readiness warns when the installed CLI does not list the selected model", async () => {
   const listings = [];
   const check = (models, { installed = true, listed = ["gpt-5.5", "gpt-5.4"] } = {}) => checkAgentReadiness({
@@ -476,5 +496,50 @@ test("dsh readiness refuses the Together sandbox", async () => {
     runtimeEnv: { DEEPSEEK_API_KEY: "k", REMOTE_KEY: "r" },
   }, { probeCli() { assert.fail("no local probe"); }, findHostGuardian: () => ({}), fetch: async () => assert.fail("no call") });
   assert.equal(checked.ok, false);
-  assert.ok(checked.checks.some(check => check.code === "agent.environment-unsupported"));
+  assert.equal(checked.checks.find(check => check.code === "agent.environment-unsupported").message,
+    "DeepSeek Harness is unverified in the Together sandbox. Run dsh Suites with the local runtime or the Kubernetes sandbox.");
+});
+
+test("dsh readiness admits the Kubernetes sandbox, which carries dsh in its image", async () => {
+  const check = (runtimeEnv) => checkAgentReadiness({
+    runtimeProfile: { environment: { kind: "kubernetes", tokenEnv: "K8S_TOKEN" }, resultStore: { kind: "local" } },
+    agentSelections: [{ adapterId: "dsh" }],
+    runtimeEnv,
+  }, {
+    probeCli() { assert.fail("Local executable does not establish sandbox readiness"); },
+    fetch() { assert.fail("Readiness does not call the cluster or the provider"); },
+    findHostGuardian: () => ({}),
+  });
+  const ready = await check({ DEEPSEEK_API_KEY: "sk-deepseek-secret", K8S_TOKEN: "cluster-secret" });
+  assert.equal(ready.ok, true, JSON.stringify(ready));
+  assert.equal(ready.checks.some(value => value.code === "agent.environment-unsupported"), false);
+  assert.equal(ready.checks.find(value => value.code === "agent.remote-unverified").message,
+    "DeepSeek Harness runs inside the Kubernetes sandbox; no local CLI installation needed.");
+  assert.equal(ready.checks.find(value => value.code === "auth.key-unverified").status, "warning");
+  assert.doesNotMatch(JSON.stringify(ready), /sk-deepseek-secret|cluster-secret/);
+  const missing = await check({ K8S_TOKEN: "cluster-secret" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.checks.find(value => value.code === "auth.missing").status, "fail");
+});
+
+test("dsh readiness refuses a loopback provider outside the local runtime", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hurdle-dsh-readiness-"));
+  const file = join(dir, "providers.json");
+  writeFileSync(file, JSON.stringify({ providers: {
+    composer: { api: "openai-responses", baseURL: "http://127.0.0.1:15721/v1", apiKeyEnv: "COMPOSER_API_KEY", models: [{ id: "m" }] },
+  } }));
+  const check = (environment) => checkAgentReadiness({
+    runtimeProfile: { environment, resultStore: { kind: "local" } },
+    agentSelections: [{ adapterId: "dsh", requestedModel: "m" }],
+    runtimeEnv: { HURDLE_DSH_PROVIDERS: file, COMPOSER_API_KEY: "k", K8S_TOKEN: "cluster-secret" },
+  }, { probeCli: async () => true, findHostGuardian: () => ({}), fetch: async () => assert.fail("no call") });
+  try {
+    const refused = await check({ kind: "kubernetes", tokenEnv: "K8S_TOKEN" });
+    assert.equal(refused.ok, false, JSON.stringify(refused));
+    assert.equal(refused.checks.find(value => value.code === "agent.dsh-provider").message,
+      "DeepSeek Harness: dsh provider 'composer' baseURL is on 127.0.0.1, which the kubernetes sandbox cannot reach; use the provider's https host and let the Guardian upstream map route it to Composer");
+    assert.equal((await check({ kind: "local" })).ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

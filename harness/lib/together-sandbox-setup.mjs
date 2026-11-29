@@ -37,14 +37,23 @@ import {
 
 const setupError = (code, message) =>
   Object.assign(new Error(message), { code });
+// Each Agent CLI's lockfile, generated with `npm install --package-lock-only
+// --ignore-scripts`, pins its whole tree by version and sha512 integrity.
+export const AGENT_CLI_ROOT = resolve(import.meta.dirname, "..", "agent-clis");
+const AGENT_CLI_BINS = Object.freeze({ "claude-code": "claude", codex: "codex", dsh: "dsh" });
 export function togetherSandboxDockerfile(agents) {
   const selected = [...new Set(agents)].sort();
   if (!selected.length || selected.some((id) => !SETUP_AGENT_PACKAGES[id]))
     throw setupError("setup.agent", "This Suite selects an unsupported Agent.");
   return [
-    "FROM node:22-bookworm",
+    // dsh needs Node >=24.9.0.
+    "FROM node:24.22.3-bookworm@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
     "RUN apt-get update && apt-get install -y python3 iproute2 curl jq git ca-certificates util-linux passwd iptables && rm -rf /var/lib/apt/lists/*",
-    `RUN npm install --global ${selected.map((id) => SETUP_AGENT_PACKAGES[id]).join(" ")}`,
+    "COPY agent-clis/ /opt/agent-clis/",
+    // npm ci fails unless every tarball matches its lockfile integrity, so only
+    // pinned code is installed and runs install scripts.
+    ...selected.map((id) =>
+      `RUN cd /opt/agent-clis/${id} && npm ci --no-audit --no-fund && ln -s /opt/agent-clis/${id}/node_modules/.bin/${AGENT_CLI_BINS[id]} /usr/local/bin/${AGENT_CLI_BINS[id]}`),
     "RUN install -d -o root -g root -m 0755 /home/user",
     "WORKDIR /home/user",
     "",
@@ -61,10 +70,12 @@ const IMAGE_ROOT = "/opt/hurdle";
 export const TOGETHER_SERVER_COMMAND = `node ${IMAGE_ROOT}/harness/bin/hurdle-sandbox-server.mjs`;
 export const IMAGE_CONTEXT_FILES = Object.freeze([
   "bin/hurdle-sandbox-server.mjs",
+  "bin/nexus-compiler.mjs",
   "lib/authority-profile.mjs",
   "lib/controller-transcript.mjs",
   "lib/run-model.mjs",
   "lib/execution-environments/guardian.mjs",
+  "lib/execution-environments/engine-shim.mjs",
   "lib/execution-environments/linux-sandbox-operations.mjs",
   "lib/execution-environments/local-workload.mjs",
   "lib/execution-environments/sandbox-server.mjs",
@@ -89,6 +100,8 @@ export function togetherImageDockerfile(agents) {
     togetherSandboxDockerfile(agents).trimEnd(),
     `COPY hurdle/ ${IMAGE_ROOT}/`,
     `RUN cd ${IMAGE_ROOT} && npm ci --omit=dev --ignore-scripts --no-audit --no-fund`,
+    // The Agent's only way to the engine: the shim, under its own name.
+    `RUN chmod 0755 ${IMAGE_ROOT}/harness/bin/nexus-compiler.mjs && ln -s ${IMAGE_ROOT}/harness/bin/nexus-compiler.mjs /usr/local/bin/nexus-compiler`,
     "",
   ].join("\n");
 }
@@ -103,6 +116,11 @@ export async function writeTogetherImageContext(directory, agents) {
   }
   for (const file of ["package.json", "package-lock.json"])
     await copyFile(asset("agent-node-runtime", file), join(root, file));
+  for (const id of new Set(agents)) {
+    await mkdir(join(directory, "agent-clis", id), { recursive: true });
+    for (const file of ["package.json", "package-lock.json"])
+      await copyFile(join(AGENT_CLI_ROOT, id, file), join(directory, "agent-clis", id, file));
+  }
 }
 
 export async function setupTogetherSandbox(
@@ -140,7 +158,7 @@ export async function setupTogetherSandbox(
     if (ids.includes("dsh"))
       throw setupError(
         "setup.agent",
-        "DeepSeek Harness (dsh) is not in the Together sandbox image yet; run dsh Suites with the local runtime.",
+        "DeepSeek Harness (dsh) is unverified in the Together sandbox; run dsh Suites with the local runtime or the Kubernetes sandbox.",
       );
     const tasks = authored.defaults.taskIds.map(
       (id) => authored.value.definition.tasks[id],
@@ -174,6 +192,13 @@ export async function setupTogetherSandbox(
             resultStore: { kind: "local", root: "../together-results-v1" },
           }
         : JSON.parse(previous);
+    // Setup only writes Together; a Runtime that names another sandbox is
+    // the operator's own and stays as it is.
+    if (!removed && config.environment?.kind === "kubernetes")
+      throw setupError(
+        "setup.runtime-kubernetes",
+        `${runtimePath} already selects the Kubernetes sandbox; setup leaves it unchanged. Edit it, or pass --runtime with another file.`,
+      );
     const savedTogether = !removed && config.environment?.kind === "together";
     // Runs use Together's own Hurdle image over its socket; nothing is built.
     const settings = normalizeTogetherSettings({

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { sweepStaleGuardianDirectories } from "../lib/execution-environments/together-guardian.mjs";
+import { KUBERNETES_MAX_LIFETIME_MS } from "../lib/execution-environments/kubernetes.mjs";
+import { STALE_GUARDIAN_DIRECTORY_MS, sweepStaleGuardianDirectories } from "../lib/execution-environments/together-guardian.mjs";
 
 const guardianPath = new URL("../verify/proxy/generic_guardian.py", import.meta.url).pathname;
 
@@ -74,12 +75,20 @@ test("stale Guardian directories are swept and fresh ones kept", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "hurdle-guardian-sweep-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const now = Date.now();
-  const old = new Date(now - 27 * 60 * 60_000);
-  for (const name of ["hurdle-guardian-old", "hurdle-guardian-fresh", "unrelated-old"]) await mkdir(join(root, name));
+  const old = new Date(now - STALE_GUARDIAN_DIRECTORY_MS - 60_000);
+  // A run at the longest lifetime still owns its directory 26 h 5 min in.
+  const live = new Date(now - (26 * 60 + 5) * 60_000);
+  for (const name of ["hurdle-guardian-old", "hurdle-guardian-live", "hurdle-guardian-fresh", "unrelated-old"]) await mkdir(join(root, name));
   await utimes(join(root, "hurdle-guardian-old"), old, old);
+  await utimes(join(root, "hurdle-guardian-live"), live, live);
   await utimes(join(root, "unrelated-old"), old, old);
   await sweepStaleGuardianDirectories(root, { now });
   assert.equal(existsSync(join(root, "hurdle-guardian-old")), false);
+  assert.equal(existsSync(join(root, "hurdle-guardian-live")), true);
   assert.equal(existsSync(join(root, "hurdle-guardian-fresh")), true);
   assert.equal(existsSync(join(root, "unrelated-old")), true);
+});
+
+test("the sweep bound outlasts the longest lifetime any run may select", () => {
+  assert.ok(STALE_GUARDIAN_DIRECTORY_MS >= KUBERNETES_MAX_LIFETIME_MS + 10 * 60_000 + 60 * 60_000);
 });

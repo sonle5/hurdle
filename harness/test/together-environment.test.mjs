@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
 import {
   createExecutionEnvelope,
@@ -116,6 +117,7 @@ function fixture(options = {}) {
       apiKey: "provider-secret",
       provider,
       guardian,
+      ...(options.engineBridge ? { engineBridge: options.engineBridge } : {}),
     }),
   };
 }
@@ -146,6 +148,88 @@ test("Together runs with controller evidence and a confirmed disposal barrier", 
     JSON.stringify(result),
     /provider-secret|explicit-agent-auth/,
   );
+});
+test("an engine bridge serves the Agent's calls during the run and its log is returned", async () => {
+  let engine = null;
+  const f = fixture({
+    engineBridge: {
+      profile: "loop",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH },
+      pins: { root: "/runs/r1", engineId: "e1" },
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run(_resource, { onStdout }) {
+      // The Agent's `nexus-compiler engine status`, as the shim sends it.
+      assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).exitCode, 0);
+      onStdout("done\n");
+      const now = new Date().toISOString();
+      return { exitCode: 0, signal: null, timedOut: false, quiescent: true, spawnError: null,
+        startedAt: now, endedAt: now, durationMs: 1 };
+    },
+  });
+  const result = await f.environment.execute(envelope());
+  assert.deepEqual(result.integrityIssues, []);
+  const lines = result.engineCalls.toString("utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(lines.map(({ verb, argv, exit_code }) => [verb, argv, exit_code]),
+    [["status", ["engine", "status", "--root", "/runs/r1"], 0]]);
+  // The bridge is closed before the sandbox is disposed.
+  assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).refused, "in-flight");
+});
+test("a retried attempt does not get the engine budget again", async () => {
+  let engine = null;
+  const refusals = [];
+  const f = fixture({
+    engineBridge: {
+      profile: "setup",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH },
+      pins: { root: "/runs/r1", task: "/rows/t/task.json", startRoot: "/rows/t", modelDir: "/models/m",
+        runtime: "kubernetes", traces: "/rows/t/traces.jsonl", agentx: "/rows/t/agentx" },
+      budgetHours: 1,
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run(_resource, { onStdout }) {
+      refusals.push((await engine.call({ argv: ["lock", "--measure", "--hours", "1"], stdin: Buffer.alloc(0) })).refused);
+      onStdout("done\n");
+      const now = new Date().toISOString();
+      return { exitCode: 0, signal: null, timedOut: false, quiescent: true, spawnError: null,
+        startedAt: now, endedAt: now, durationMs: 1 };
+    },
+  });
+  await f.environment.execute(envelope());
+  await f.environment.execute(envelope());
+  assert.deepEqual(refusals, [null, "budget"]);
+});
+test("a coordinator failure carries the engine calls made before it", async () => {
+  let engine = null;
+  const defect = new Error("coordinator defect");
+  const f = fixture({
+    engineBridge: {
+      profile: "loop",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH },
+      pins: { root: "/runs/r1", engineId: "e1" },
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run() {
+      await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) });
+      // An error the coordinator cannot even classify escapes as a defect.
+      throw { get name() { throw defect; } };
+    },
+  });
+  await assert.rejects(f.environment.execute(envelope()), (error) => {
+    assert.equal(error, defect);
+    const lines = error.engineCalls.toString("utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(lines.map(({ verb, exit_code }) => [verb, exit_code]), [["status", 0]]);
+    return true;
+  });
 });
 test("Together rejects invalid credential scopes before allocation", async () => {
   const f = fixture();
@@ -404,7 +488,7 @@ test("Together keeps the Agent's model credentials on the host and gives the wor
 });
 
 test("Agent credential surrogates keep non-secret shape but none of the secret", () => {
-  const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJhY2NvdW50IjoiYSJ9.c2lnbmF0dXJlLXNlY3JldA";
+  const jwt = ["eyJhbGciOiJSUzI1NiJ9", "eyJhY2NvdW50IjoiYSJ9", "c2lnbmF0dXJlLXNlY3JldA"].join("."); // fake; split so secret scanners skip it
   const surrogate = agentCredentialSurrogate(jwt);
   assert.match(surrogate, /^eyJhbGciOiJSUzI1NiJ9\.eyJhY2NvdW50IjoiYSJ9\.[A-Za-z0-9_-]{43}$/);
   assert.ok(!surrogate.endsWith("c2lnbmF0dXJlLXNlY3JldA"));

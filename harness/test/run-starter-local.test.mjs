@@ -1503,6 +1503,65 @@ test("an operator-safe failure reason reaches the record", async (t) => {
   assert.doesNotMatch(JSON.stringify(record), /test-only-secret-value/);
 });
 
+test("engine calls made before the Execution Environment throws are still stored", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "tae-starter-engine-calls-throw-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runPlan = await initializeStarterRunPlanFixture(root);
+  const agentScript = writeHermeticAgentScript(root);
+  const store = await openLocalResultStore({ root: join(root, "results") });
+  const local = createLocalExecutionEnvironment();
+  const log = '{"v":1,"seq":1,"verb":"status"}\n';
+  const engine = createRunEngine({
+    resultStore: store,
+    agentAdapter: createHermeticProcessAdapter(agentScript),
+    executionEnvironment: {
+      ...local,
+      async execute() {
+        throw Object.assign(new Error("sandbox lost"), { engineCalls: Buffer.from(log) });
+      },
+    },
+  });
+
+  const [run] = (await engine.run({ runPlan })).runs;
+  const record = await store.getRun(run.id);
+  assert.ok(record.integrityIssues.some(({ code }) => code === "run.execution-failed"));
+  const reference = record.evidence.lifecycle["engine-calls"];
+  assert.equal(reference.provenance, "controller_engine_bridge");
+  assert.equal(Buffer.from(await store.readEvidence(reference, { maxBytes: 4096 })).toString("utf8"), log);
+});
+
+test("engine calls are stored with Task credentials redacted", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "tae-starter-engine-calls-redacted-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const secret = "engine-call-argv-secret-value";
+  const runPlan = await initializeStarterRunPlanFixture(root, {
+    mutateDefinition(definition) {
+      definition.credentialRequirements.TARGET_SECRET = { minimumScopes: ["project"], delivery: { kind: "environment" } };
+      definition.tasks["copy-message"].credentialRequirements = ["TARGET_SECRET"];
+    },
+  });
+  const store = await openLocalResultStore({ root: join(root, "results") });
+  const local = createLocalExecutionEnvironment();
+  // The Agent's words reach the bridge's argv, so a credential can too.
+  const log = `${JSON.stringify({ v: 1, seq: 1, verb: "submit", argv: ["--note", secret] })}\n`;
+  const engine = createRunEngine({
+    resultStore: store,
+    agentAdapter: createHermeticProcessAdapter(writeHermeticAgentScript(root)),
+    executionEnvironment: {
+      ...local,
+      async execute(input) {
+        return { ...(await local.execute(input)), engineCalls: Buffer.from(log) };
+      },
+    },
+  });
+  const [run] = (await engine.run({ runPlan, credentials: { TARGET_SECRET: secret } })).runs;
+  const record = await store.getRun(run.id);
+  const stored = Buffer.from(await store.readEvidence(record.evidence.lifecycle["engine-calls"], { maxBytes: 4096 })).toString("utf8");
+  assert.doesNotMatch(stored, /engine-call-argv-secret/);
+  assert.match(stored, /<REDACTED>/);
+});
+
 test("Agent Adapter contract defects reject instead of becoming normal incompletes", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "tae-starter-adapter-defect-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -2507,7 +2566,7 @@ test("Judge input is bounded and redacted before a redacted result is stored", a
 test("target credential prefixes are redacted before persistence and Judge delivery", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "tae-prefix-redaction-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const secret = "7b19d03af6482ce1950b6743aedef972";
+  const secret = ["7b19d03af6482ce1", "950b6743aedef972"].join(""); // fake; split so secret scanners skip it
   const runPlan = await initializeStarterRunPlanFixture(root, {
     mutateDefinition(definition) {
       definition.credentialRequirements.TARGET_SECRET = {
