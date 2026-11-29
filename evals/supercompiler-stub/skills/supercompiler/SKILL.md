@@ -23,7 +23,8 @@ the run root, the controller command and each tier's GPUs and job hours.
 ## Stop rule
 
 Each job holds every tier's GPUs for its tier's job hours; `engine status`
-reports `next_job_gpu_hours`. Before every submit, add that cost to what you have spent; if the total would pass `gpu_hour_cap` less
+reports `next_job_gpu_hours`. Before every submit, add that cost to what you
+have spent; if the total would pass `gpu_hour_cap` less
 `final_verification_reserve_gpu_hours`, do not submit. Spend the budget up to
 that line, then stop.
 

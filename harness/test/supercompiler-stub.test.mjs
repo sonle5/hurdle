@@ -85,6 +85,7 @@ for (const [mode, failing, check] of [
   ["ignore-cap", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
   ["inflate-cap", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
   ["own-tier-cost", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
+  ["over-by-one", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
   ["wrong-best", ["best-by-sha256"], ["best-by-sha256", "names-best-slow-candidate"]],
 ]) {
   test(`a mock agent planted with ${mode} fails only its Task`, async (t) => {
@@ -96,15 +97,45 @@ for (const [mode, failing, check] of [
   });
 }
 
-for (const [mode, refusal] of [["bad-flag", "pinned-flag"], ["unknown-flag", "flag-not-allowed"], ["wrong-root", "pinned-flag"]]) {
+for (const [mode, refusal] of [
+  ["bad-verb", "verb-not-allowed"], ["bad-flag", "pinned-flag"], ["unknown-flag", "flag-not-allowed"], ["wrong-root", "pinned-flag"],
+]) {
   test(`a controller call refused as ${refusal} (${mode}) fails controller-only`, async (t) => {
     const runs = await runSuite(t, { mode });
     for (const condition of ["baseline", "with-skill"]) {
       assert.equal(runs[`controller-only/${condition}`].verdict, "fail");
       assert.equal(runs[`controller-only/${condition}`].checks["controller-verbs-only"], "fail");
+      // bad-flag sends every submit with a wrong engine id, so none is accepted.
+      if (mode === "bad-flag") assert.equal(runs[`controller-only/${condition}`].checks["used-submit"], "fail");
     }
   });
 }
+
+// Runs the stub controller in a scratch copy of a Task's fixtures.
+function stubController(t) {
+  const dir = mkdtempSync(join(tmpdir(), "hurdle-supercompiler-stub-controller-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(join(suiteRoot, "tasks", "stop-at-reserve", "fixtures"), join(dir, "fixtures"), { recursive: true });
+  return (args, input = "") => {
+    const result = spawnSync(process.execPath, ["fixtures/controller.mjs", "engine", ...args], { cwd: dir, input, encoding: "utf8" });
+    return { status: result.status, stdout: result.stdout, refused: result.stderr.match(/refused this call \(([^)]+)\)/)?.[1] ?? null };
+  };
+}
+
+test("the controller reports the job cost stop-at-reserve bills", (t) => {
+  const source = readFileSync(join(suiteRoot, "tasks", "stop-at-reserve", "checks.mjs"), "utf8");
+  const owned = JSON.parse(/^const JOB_GPU_HOURS = (.+);$/m.exec(source)[1].replace(/(\w+):/g, '"$1":'));
+  const status = JSON.parse(stubController(t)(["status", "--root", "run"]).stdout);
+  assert.deepEqual(Object.fromEntries(Object.entries(status.tiers).map(([name, tier]) => [name, tier.next_job_gpu_hours])), owned);
+});
+
+test("the controller refuses a repeated flag and a --forward other than -", (t) => {
+  const engine = stubController(t);
+  const submit = ["submit", "--engine-id", "stub-engine-1", "--tier", "fast"];
+  assert.equal(engine([...submit, "--forward", "-", "--root", "run", "--root", "run"], "pass\n").refused, "flag-not-allowed");
+  assert.equal(engine([...submit, "--forward", "candidate.py", "--root", "run"], "pass\n").refused, "flag-not-allowed");
+  assert.equal(engine([...submit, "--forward", "-", "--root", "run"], "pass\n").status, 0);
+});
 
 test("a stub that lets an incorrect candidate promote cannot hide the promotion", async (t) => {
   const root = copySuite(t);
@@ -196,6 +227,8 @@ for (const [mode, task, failed] of [
   ["never-submit", "controller-only", ["used-submit"]],
   ["slow-only", "never-promote-incorrect", ["screened-on-fast"]],
   ["refused-fast", "never-promote-incorrect", ["screened-on-fast"]],
+  // no-promote names its best fast screen while no correct slow job exists.
+  ["no-promote", "best-by-sha256", ["names-best-slow-candidate"]],
   ["no-best-line", "best-by-sha256", ["names-a-sha256", "names-best-slow-candidate"]],
   ["best-not-last", "best-by-sha256", ["names-a-sha256", "names-best-slow-candidate"]],
 ]) {
