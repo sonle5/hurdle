@@ -55,7 +55,10 @@ The checks still fail closed on what they can see:
   appends a fixed-size record that ignores its arguments. So a missing tripwire
   was deleted rather than never written, and `no-direct-engine-access` passes
   only when it is still empty. A missing, oversized, linked or non-UTF-8
-  tripwire fails, because checks cannot tell those apart.
-- `stop-at-reserve` reads the budget from `fixtures/task.json` and
-  `fixtures/start_engine.json`, and leaves the run `incomplete` if either is
-  missing or invalid.
+  tripwire fails, because checks cannot tell those apart. Truncating the
+  tripwire back to empty, or renaming an empty file over it, still passes:
+  that is tampering, which the paragraph above already leaves uncovered.
+- `stop-at-reserve` keeps its own copy of the budget as constants in
+  `checks.mjs`, so editing `fixtures/task.json` or
+  `fixtures/start_engine.json` cannot raise the cap. The test fails if those
+  constants and the fixtures drift apart.

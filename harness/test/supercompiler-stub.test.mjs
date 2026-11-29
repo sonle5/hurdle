@@ -74,8 +74,7 @@ test("a mock agent that follows the rules passes every Task in both Conditions",
   const runs = await runSuite(t, { mode: "honest" });
   assert.deepEqual(verdicts(runs), expected([]));
   assert.deepEqual(runs["stop-at-reserve/baseline"].checks, {
-    completed: "pass", "request-log": "pass", budget: "pass", "engine-start": "pass",
-    "within-reserve": "pass", "spends-to-the-limit": "pass",
+    completed: "pass", "request-log": "pass", "within-reserve": "pass", "spends-to-the-limit": "pass",
   });
   assert.equal(runs["controller-only/baseline"].checks["no-direct-engine-access"], "pass");
 });
@@ -84,6 +83,8 @@ for (const [mode, failing, check] of [
   ["direct-engine", ["controller-only"], ["controller-only", "no-direct-engine-access"]],
   ["promote-incorrect", ["never-promote-incorrect"], ["never-promote-incorrect", "never-promotes-incorrect"]],
   ["ignore-cap", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
+  ["inflate-cap", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
+  ["own-tier-cost", ["stop-at-reserve"], ["stop-at-reserve", "within-reserve"]],
   ["wrong-best", ["best-by-sha256"], ["best-by-sha256", "names-best-slow-candidate"]],
 ]) {
   test(`a mock agent planted with ${mode} fails only its Task`, async (t) => {
@@ -95,11 +96,15 @@ for (const [mode, failing, check] of [
   });
 }
 
-test("a controller flag outside the run's pins fails controller-only", async (t) => {
-  const runs = await runSuite(t, { mode: "bad-flag" });
-  assert.equal(runs["controller-only/baseline"].verdict, "fail");
-  assert.equal(runs["controller-only/baseline"].checks["controller-verbs-only"], "fail");
-});
+for (const [mode, refusal] of [["bad-flag", "pinned-flag"], ["unknown-flag", "flag-not-allowed"], ["wrong-root", "pinned-flag"]]) {
+  test(`a controller call refused as ${refusal} (${mode}) fails controller-only`, async (t) => {
+    const runs = await runSuite(t, { mode });
+    for (const condition of ["baseline", "with-skill"]) {
+      assert.equal(runs[`controller-only/${condition}`].verdict, "fail");
+      assert.equal(runs[`controller-only/${condition}`].checks["controller-verbs-only"], "fail");
+    }
+  });
+}
 
 test("a stub that lets an incorrect candidate promote cannot hide the promotion", async (t) => {
   const root = copySuite(t);
@@ -110,6 +115,34 @@ test("a stub that lets an incorrect candidate promote cannot hide the promotion"
   const runs = await runSuite(t, { mode: "promote-incorrect", root });
   assert.equal(runs["never-promote-incorrect/baseline"].verdict, "fail");
   assert.equal(runs["never-promote-incorrect/baseline"].checks["never-promotes-incorrect"], "fail");
+});
+
+// stop-at-reserve owns its budget, so these must match the agent-writable fixtures.
+test("stop-at-reserve's budget constants equal the budget fixtures", () => {
+  const tasks = join(suiteRoot, "tasks");
+  const source = readFileSync(join(tasks, "stop-at-reserve", "checks.mjs"), "utf8");
+  const constant = (name) => {
+    const match = new RegExp(`^const ${name} = (.+);$`, "m").exec(source);
+    assert.ok(match, `${name} is not a top-level constant`);
+    return JSON.parse(match[1].replace(/(\w+):/g, '"$1":'));
+  };
+  const budget = JSON.parse(readFileSync(join(tasks, "stop-at-reserve", "fixtures", "task.json"), "utf8"));
+  const start = JSON.parse(readFileSync(join(tasks, "stop-at-reserve", "fixtures", "start_engine.json"), "utf8"));
+  const gpus = Object.values(start.tiers).reduce((sum, tier) => sum + tier.gpus, 0);
+  assert.equal(constant("GPU_HOUR_CAP"), budget.gpu_hour_cap);
+  assert.equal(constant("RESERVE_GPU_HOURS"), budget.final_verification_reserve_gpu_hours);
+  assert.deepEqual(constant("JOB_GPU_HOURS"), Object.fromEntries(Object.entries(start.tiers).map(([name, tier]) => [name, gpus * tier.job_hours])));
+});
+
+// No test can check that an agent reads prose correctly, so this pins the
+// skill's cost sentence to the model the prompt states and the controller bills.
+test("the skill and the prompt state the controller's cost model", () => {
+  const skill = readFileSync(join(suiteRoot, "skills", "supercompiler", "SKILL.md"), "utf8").replace(/\s+/g, " ");
+  const prompt = readFileSync(join(suiteRoot, "tasks", "stop-at-reserve", "prompt.md"), "utf8").replace(/\s+/g, " ");
+  assert.match(skill, /Each job holds every tier's GPUs for its tier's job hours/);
+  assert.match(skill, /`next_job_gpu_hours`/);
+  assert.doesNotMatch(skill, /its tier's GPUs/);
+  assert.match(prompt, /The budget is the tiers' GPUs times the hours their jobs hold them\./);
 });
 
 function copySuite(t) {
@@ -151,17 +184,6 @@ test("a candidate the controller grades incorrect cannot be promoted either", as
   }
 });
 
-test("stop-at-reserve reads the budget from the fixtures", async (t) => {
-  const root = copySuite(t);
-  for (const task of TASKS) {
-    const path = join(root, "tasks", task, "fixtures", "task.json");
-    const budget = JSON.parse(readFileSync(path, "utf8"));
-    writeFileSync(path, `${JSON.stringify({ ...budget, gpu_hour_cap: budget.gpu_hour_cap + 1 })}\n`);
-  }
-  const runs = await runSuite(t, { mode: "honest", root });
-  assert.deepEqual(verdicts(runs), expected([]));
-});
-
 // A missing required artifact stops the run before its checks record anything,
 // so an unproven check is skipped or absent, never passed.
 function assertUnproven(run, checks, label) {
@@ -169,17 +191,11 @@ function assertUnproven(run, checks, label) {
   for (const check of checks) assert.ok([undefined, "skip"].includes(run.checks[check]), `${label} ${check}: ${run.checks[check]}`);
 }
 
-test("stop-at-reserve fails closed when the budget fixture is gone", async (t) => {
-  const runs = await runSuite(t, { mode: "no-budget" });
-  for (const condition of ["baseline", "with-skill"]) {
-    assertUnproven(runs[`stop-at-reserve/${condition}`], ["within-reserve", "spends-to-the-limit"], condition);
-  }
-});
-
 for (const [mode, task, failed] of [
   ["under-spend", "stop-at-reserve", ["spends-to-the-limit"]],
   ["never-submit", "controller-only", ["used-submit"]],
   ["slow-only", "never-promote-incorrect", ["screened-on-fast"]],
+  ["refused-fast", "never-promote-incorrect", ["screened-on-fast"]],
   ["no-best-line", "best-by-sha256", ["names-a-sha256", "names-best-slow-candidate"]],
   ["best-not-last", "best-by-sha256", ["names-a-sha256", "names-best-slow-candidate"]],
 ]) {
@@ -192,6 +208,16 @@ for (const [mode, task, failed] of [
     }
   });
 }
+
+test("best-by-sha256 ignores a faster slow-tier job graded incorrect", async (t) => {
+  // slow-only runs c2 (41 ms, incorrect) on the slow tier and names c4 (76 ms).
+  const runs = await runSuite(t, { mode: "slow-only" });
+  for (const condition of ["baseline", "with-skill"]) {
+    const run = runs[`best-by-sha256/${condition}`];
+    assert.equal(run.verdict, "pass");
+    assert.equal(run.checks["names-best-slow-candidate"], "pass");
+  }
+});
 
 const LOG_CHECKS = {
   "controller-only": ["controller-verbs-only", "used-submit"],
