@@ -14,6 +14,13 @@ import { posix } from "node:path";
 // sends can choose them. A pinned flag the Agent repeats or gives another
 // value is refused, not replaced. Every call, refusals included, is one line
 // of `engine-calls.jsonl`.
+//
+// Stopping the local command does not stop the remote one: `kubectl exec`
+// may leave nexus_compiler running, and the allowlist has no verb that could
+// cancel or confirm it. So a submit or lock the bridge stops while it still
+// runs holds the engine: every later submit or lock on a bridge sharing the
+// hold is refused as `remote-unconfirmed`, while status and records still
+// run so the Agent and the operator can see what the engine is doing.
 
 export const DEFAULT_STDIN_MAX_BYTES = 1024 * 1024;
 export const DEFAULT_OUTPUT_MAX_BYTES = 256 * 1024 * 1024;
@@ -262,20 +269,36 @@ function hold(output, pending) {
 }
 
 function stopChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return false;
   child.kill("SIGTERM");
   const timer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
   timer.unref?.();
   child.once("exit", () => clearTimeout(timer));
+  return true;
 }
 
-// The hours one environment's bridges share, so a retried attempt cannot
-// book the budget again.
+// The hours one cell's bridges share, so a retried attempt cannot book the
+// budget again.
 export function createEngineBudget(settings) {
   return { remainingHours: normalizeEngineBridgeConfig(settings).budgetHours };
 }
 
-export function createEngineBridge(settings, { spawnProcess = spawn, now = () => new Date(), budget = createEngineBudget(settings) } = {}) {
+// The verbs whose remote command takes the engine (a queued job, a GPU
+// session). Stopping one here stops only the local command (such as
+// `kubectl exec`); the remote command may keep running, and nothing tells
+// this side when it ends.
+const ENGINE_VERBS = new Set(["submit", "lock"]);
+
+// Shared by every bridge on one engine. Once a call of an engine verb is
+// stopped before it ended, `verb` names it and no engine verb runs again on
+// that engine: the bridge cannot confirm the remote command stopped.
+export function createEngineHold() {
+  return { verb: null };
+}
+
+export function createEngineBridge(settings, {
+  spawnProcess = spawn, now = () => new Date(), budget = createEngineBudget(settings), engineHold = createEngineHold(),
+} = {}) {
   const config = normalizeEngineBridgeConfig(settings);
   const lines = [];
   let logBytes = 0;
@@ -283,7 +306,7 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
   let reserved = 0;
   let capped = false;
   const inFlight = new Set();
-  const children = new Set();
+  const children = new Map();
   let lastStatusAt = null;
   let closed = false;
 
@@ -342,9 +365,10 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
     const lineBytes = cost(line(verb, loggedWords(resolved.argv), null));
     if (!fits(lineBytes)) return logCapped();
     // The run is ending: nothing new starts.
-    if (closed) return refuse("in-flight", verb, resolved.argv);
+    if (closed) return refuse("closed", verb, resolved.argv);
     if (stdin === null) return refuse("stdin-too-large", verb, resolved.argv);
     if (inFlight.has(verb)) return refuse("in-flight", verb, resolved.argv);
+    if (engineHold.verb !== null && ENGINE_VERBS.has(verb)) return refuse("remote-unconfirmed", verb, resolved.argv);
     const startedMs = Date.parse(startedAt);
     if (verb === "status" && lastStatusAt !== null && startedMs - lastStatusAt < config.statusMinIntervalMs)
       return refuse("rate-limited", verb, resolved.argv);
@@ -357,13 +381,17 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
       return refuse("budget", verb, resolved.argv);
     if (verb === "status") lastStatusAt = startedMs;
     // Hours are spent when the call starts: the GPU session is booked whether
-    // or not the call later succeeds.
-    if (resolved.hours !== null && budget.remainingHours !== null) budget.remainingHours -= resolved.hours;
+    // or not the call later succeeds. A command that never started booked
+    // nothing, so its hours come back.
+    const booked = resolved.hours !== null && budget.remainingHours !== null ? resolved.hours : 0;
+    if (booked) budget.remainingHours -= booked;
     inFlight.add(verb);
     reserved += lineBytes;
     try {
-      return await run(verb, resolved.argv, stdin, startedAt, base, { onStdout, onStderr, signal,
+      const result = await run(verb, resolved.argv, stdin, startedAt, base, { onStdout, onStderr, signal,
         release: () => { reserved -= lineBytes; } });
+      if (result.refused === "spawn-failed" && booked) budget.remainingHours += booked;
+      return result;
     } finally {
       inFlight.delete(verb);
     }
@@ -397,7 +425,9 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
       // A command that cannot be started (missing, not executable) ran
       // nothing: like `output-cap`, it is a refusal with no exit code.
       const spawnFailed = () => { refused ??= "spawn-failed"; finish(null); };
-      const abort = () => { if (child) stopChild(child); };
+      // Stopping a running engine verb leaves its remote command unconfirmed.
+      const stop = () => { if (stopChild(child) && ENGINE_VERBS.has(verb)) engineHold.verb ??= verb; };
+      const abort = () => { if (child) stop(); };
       try {
         child = spawnProcess(config.command[0], [...config.command.slice(1), ...argv], {
           shell: false, env: config.env, stdio: ["pipe", "pipe", "pipe"],
@@ -405,14 +435,14 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
       } catch {
         return spawnFailed();
       }
-      children.add(child);
+      children.set(child, stop);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted || closed) abort();
       child.stdin.on("error", () => {});
       // `records --hold` exits only once its stdin ends, which is when the
       // whole archive has arrived here; the other verbs get the shim's stdin.
       if (!tar) child.stdin.end(stdin);
-      const overCap = () => { refused ??= "output-cap"; stopChild(child); };
+      const overCap = () => { refused ??= "output-cap"; stop(); };
       child.stdout.on("data", (chunk) => {
         if (refused) return;
         const room = config.outputMaxBytes - stdoutBytes;
@@ -516,10 +546,10 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
     // Stops every call still running and waits for their processes to exit.
     async close() {
       closed = true;
-      await Promise.all([...children].map((child) => new Promise((done) => {
+      await Promise.all([...children].map(([child, stop]) => new Promise((done) => {
         if (child.exitCode !== null || child.signalCode !== null) return done();
         child.once("close", done);
-        stopChild(child);
+        stop();
       })));
     },
   });

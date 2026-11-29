@@ -152,10 +152,21 @@ them, and refuses a call that gives one another value or repeats it. `records`
 always runs with `--hold`, and its tar stream must end with its end-of-archive
 marker. Stdin is at most 1 MiB, one call per verb runs at a time, `status` is
 rate limited, `records` output is capped (256 MiB by default), and setup's
-`lock --hours` must be at least 1 and fit the remaining budget. Every call, refusals included, is
+`lock --hours` must be at least 1 and fit the remaining budget. The budget
+(`budgetHours`) belongs to one cell, a Task and trial: its retries share it, and
+every other cell has its own; there is no run-wide total. Every call, refusals included, is
 a line of the run's `engine-calls` evidence (`engine-calls.jsonl`), at most 16 MiB; a
-command that cannot be started is refused as `spawn-failed`. A call still
-running when the run ends or the stream closes is sent SIGTERM.
+command that cannot be started is refused as `spawn-failed` and gives its hours
+back. A call still running when the run ends or the stream closes is sent
+SIGTERM, and later calls on that bridge are refused as `closed`.
+
+Stopping the local command does not prove the remote one stopped: `kubectl
+exec` can leave nexus_compiler running, and no allowed verb can cancel it. So
+once the bridge stops a `submit` or `lock` that is still running (cancellation,
+stream close, output cap, or the run ending), every later `submit` or `lock` in
+that environment, in any cell, is refused as `remote-unconfirmed`. `status` and
+`records` still run. Check the engine yourself and start a new run once it is
+idle.
 
 **Ending.** Closing the socket from either side terminates the sandbox, except
 that a Kubernetes pod waits out its reconnect window first. Hurdle

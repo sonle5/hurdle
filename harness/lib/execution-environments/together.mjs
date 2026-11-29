@@ -12,7 +12,7 @@ import {
 } from "../execution-progress.mjs";
 import { deepFreeze, RunSelectionInputError } from "../run-model.mjs";
 import { createTogetherSocketProvider } from "./together-socket-provider.mjs";
-import { createEngineBridge, createEngineBudget } from "./engine-bridge.mjs";
+import { createEngineBridge, createEngineBudget, createEngineHold } from "./engine-bridge.mjs";
 import { randomBytes } from "node:crypto";
 import { sealCredentialBindings } from "../sealed-credential-delivery.mjs";
 import {
@@ -249,8 +249,16 @@ export function createGuardedSandboxEnvironment({
   // (engine-bridge.mjs); null serves no engine calls.
   engineBridge = null,
 }) {
-  // One budget for every execution, retries included.
-  const engineBudget = engineBridge === null ? null : createEngineBudget(engineBridge);
+  // One budget per cell, shared by that cell's attempts, so a retry cannot
+  // book it again and one cell's hours do not depend on another's.
+  const engineBudgets = new Map();
+  const engineBudget = ({ cellId }) => {
+    if (!engineBudgets.has(cellId)) engineBudgets.set(cellId, createEngineBudget(engineBridge));
+    return engineBudgets.get(cellId);
+  };
+  // One engine for every execution: a call stopped before its remote command
+  // was confirmed stopped holds it for all of them.
+  const engineHold = createEngineHold();
   if (typeof entropy !== "function")
     throw new TypeError(`${label} Execution Environment entropy must be a function`);
   if (["prepare", "attach", "seal"].some((method) => typeof guardian?.[method] !== "function"))
@@ -391,7 +399,7 @@ export function createGuardedSandboxEnvironment({
             if (engineBridge !== null) {
               if (typeof resource.attachEngine !== "function")
                 throw new TypeError(`${label} provider cannot serve engine calls`);
-              bridge = createEngineBridge(engineBridge, { budget: engineBudget });
+              bridge = createEngineBridge(engineBridge, { budget: engineBudget(envelope), engineHold });
               resource.attachEngine(bridge);
             }
             active(envelope.signal);

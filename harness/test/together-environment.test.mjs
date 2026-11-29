@@ -176,9 +176,9 @@ test("an engine bridge serves the Agent's calls during the run and its log is re
   assert.deepEqual(lines.map(({ verb, argv, exit_code }) => [verb, argv, exit_code]),
     [["status", ["engine", "status", "--root", "/runs/r1"], 0]]);
   // The bridge is closed before the sandbox is disposed.
-  assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).refused, "in-flight");
+  assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).refused, "closed");
 });
-test("a retried attempt does not get the engine budget again", async () => {
+test("a retried attempt does not get the engine budget again; another cell has its own", async () => {
   let engine = null;
   const refusals = [];
   const f = fixture({
@@ -201,9 +201,45 @@ test("a retried attempt does not get the engine budget again", async () => {
         startedAt: now, endedAt: now, durationMs: 1 };
     },
   });
-  await f.environment.execute(envelope());
-  await f.environment.execute(envelope());
-  assert.deepEqual(refusals, [null, "budget"]);
+  // Two attempts of one cell, then the first attempt of another.
+  await f.environment.execute(envelope({ executionId: "run-a1", cellId: "group/1" }));
+  await f.environment.execute(envelope({ executionId: "run-a2", cellId: "group/1" }));
+  await f.environment.execute(envelope({ executionId: "run-b1", cellId: "group/2" }));
+  assert.deepEqual(refusals, [null, "budget", null]);
+});
+test("a submit stopped with one execution's bridge holds the engine for the next execution", async () => {
+  let engine = null;
+  const refusals = [];
+  let first = true;
+  const f = fixture({
+    engineBridge: {
+      profile: "loop",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH, FAKE_ENGINE_MODE: "hang" },
+      pins: { root: "/runs/r1", engineId: "e1" },
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run(_resource, { onStdout }) {
+      if (first) {
+        first = false;
+        // The Agent's run ends with its submit still running; the bridge stops it.
+        await new Promise((started) => {
+          engine.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) }, { onStdout: started });
+        });
+      } else {
+        refusals.push((await engine.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) })).refused);
+      }
+      onStdout("done\n");
+      const now = new Date().toISOString();
+      return { exitCode: 0, signal: null, timedOut: false, quiescent: true, spawnError: null,
+        startedAt: now, endedAt: now, durationMs: 1 };
+    },
+  });
+  await f.environment.execute(envelope({ cellId: "group/1" }));
+  await f.environment.execute(envelope({ cellId: "group/2" }));
+  assert.deepEqual(refusals, ["remote-unconfirmed"]);
 });
 test("a coordinator failure carries the engine calls made before it", async () => {
   let engine = null;
