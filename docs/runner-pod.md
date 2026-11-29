@@ -7,9 +7,9 @@ record to one run volume.
 
 | Container | Entrypoint | Holds | Writes |
 | --- | --- | --- | --- |
-| controller | `harness/bin/runner-controller.mjs` | projected ServiceAccount token, kubeconfig, `guardian-link` (rw) | `<runVolume>/controller`, `<runVolume>/hurdle` (three exports) |
+| controller | `harness/bin/runner-controller.mjs` | projected ServiceAccount token, kubeconfig, `guardian-link` (rw) | `<runVolume>/controller`, `<runVolume>/hurdle` (three exports; its only writer) |
 | guardian | `harness/bin/runner-guardian.mjs` | `composer-handoff` (ro), `guardian-link` (ro), mitmdump | `<runVolume>/guardian/<run>` |
-| composer | `harness/bin/runner-composer.mjs` | provider key Secret, `composer-handoff` (rw) | `<runVolume>/composer`, `<runVolume>/hurdle/composer-usage.jsonl` |
+| composer | `harness/bin/runner-composer.mjs` | provider key Secret, `composer-handoff` (rw) | `<runVolume>/composer` (including `composer-usage.jsonl`) |
 
 The pod sets `automountServiceAccountToken: false` and does not set
 `shareProcessNamespace`. The controller's token is a projected volume; the pod
@@ -112,16 +112,23 @@ case; the pod spec must set it.
 
 ## Run records
 
-nexus-compiler's evaluator copies `<runVolume>/hurdle` into `RUN_DIR/hurdle`
-and scores the run from it. The directory is 0700 and every file 0600, written
+nexus-compiler's evaluator copies `<runVolume>/hurdle` into `RUN_DIR/hurdle`,
+copies `<runVolume>/composer/composer-usage.jsonl` next to those files, and
+scores the run from them. Each directory is 0700 and every file 0600, written
 whole (a sibling, then a rename).
 
 | File | Writer | Source |
 | --- | --- | --- |
-| `engine-calls.jsonl` | controller | each complete Run's `engine-calls` lifecycle evidence |
-| `transcript.jsonl` | controller | each complete Run's transcript evidence (the Agent's JSONL transcript); absent when no Run stored one |
-| `model-usage.jsonl` | controller | each Guardian session's `model-usage.jsonl` |
-| `composer-usage.jsonl` | composer | Composer's `proxy_request_logs` rows (build contract §3) |
+| `hurdle/engine-calls.jsonl` | controller | each complete Run's `engine-calls` lifecycle evidence |
+| `hurdle/transcript.jsonl` | controller | each complete Run's transcript evidence (the Agent's JSONL transcript); absent when no Run stored one |
+| `hurdle/model-usage.jsonl` | controller | each Guardian session's `model-usage.jsonl` |
+| `composer/composer-usage.jsonl` | composer | Composer's `proxy_request_logs` rows (build contract §3) |
+
+`<runVolume>/hurdle` has one writer, the controller. The evaluator checks
+Composer's spend against the Guardian's, so Composer writes its file only in
+its own directory: a compromised Composer can then rewrite its own side of
+that check but not the controller's. The controller does not copy Composer's
+file.
 
 The controller writes its three files after Hurdle returns or throws, and
 before the exit record, which stops the other containers. Each file is the
@@ -174,9 +181,16 @@ logged as `runner.export-failed`, the exit record is still written and carries
 the error as `exportError` (no record content), and the controller writes none
 of its three files, so the evaluator refuses the run.
 
-The composer container writes `composer-usage.jsonl` after its sidecar has
-shut down on the exit record, so every request Composer logged is in its
-database. It reads `proxy_request_logs` with `sqlite3 -readonly -json`, keeps
+The guardian container writes `<runVolume>/guardian`, so the controller does
+not follow a link there. It opens each usage log with `O_NOFOLLOW` (and
+`O_NONBLOCK`, so a FIFO cannot hang it) and checks that the log is a regular
+file and its session directory a real directory, not a link. Anything else
+fails the export closed as above. The controller reads nothing under
+`<runVolume>/composer` for the export.
+
+The composer container writes `composer/composer-usage.jsonl` after its
+sidecar has shut down on the exit record, so every request Composer logged is
+in its database. It reads `proxy_request_logs` with `sqlite3 -readonly -json`, keeps
 the rows created since the launcher started, and writes each as the v1
 contract row: `v`, `request_id`, `session_id`, `created_at` (ISO 8601),
 `provider` (Composer's provider name, else the gateway provider's display
@@ -194,7 +208,8 @@ its `composer-usage.jsonl` misses the earlier requests. The pod spec's
 should refuse the run, and its Guardian-against-Composer usage check fails
 closed because the Guardian's total is higher.
 
-Every start clears its own exports first: the files carry no pod name, so a
+Every start clears its own exports first (the controller its three files in
+`hurdle/`, Composer its file in `composer/`): the files carry no pod name, so a
 restarted container or a reused run volume could otherwise pass an earlier
 run's records as this run's.
 

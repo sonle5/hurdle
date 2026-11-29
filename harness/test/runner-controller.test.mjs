@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import { checkAgentReadiness } from "../lib/agent-readiness.mjs";
 import { readRunnerConfig, runRunnerController, RUNNER_TOKEN_ENV, stopOnControllerExit } from "../lib/runner-controller.mjs";
 import { canonicalRunRecordV3Fixture } from "./helpers/canonical-run-record-v3.mjs";
 
+const execFileAsync = promisify(execFile);
 const IMAGE = `registry.example.com/hurdle-sandbox@sha256:${"0".repeat(64)}`;
 
 async function runnerPod(t, overrides = {}) {
@@ -522,8 +525,64 @@ test("a failed export still writes the exit record, with the error and no partia
   // The sidecars stop on the exit record, so it is written whatever the export did.
   const exit = await exitRecord(config);
   assert.deepEqual({ pod: exit.pod, exitCode: exit.exitCode }, { pod: hostname(), exitCode: 0 });
-  assert.match(exit.exportError, /EISDIR/);
+  assert.match(exit.exportError, /Guardian usage log is not a regular file/);
   assert.deepEqual(existsSync(join(config.runVolume, "hurdle")) ? await readdir(join(config.runVolume, "hurdle")) : [], []);
+});
+
+// The guardian container writes guardian/, so a link there could make the
+// controller export a file only the controller should read.
+async function runWithPlantedLink(t, plant) {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  const target = join(config.runVolume, "controller", "not-a-usage-log");
+  await writeFile(target, "{\"planted\":\"controller-only\"}\n");
+  const guardian = fakeGuardian(["b".repeat(32)]);
+  const environments = [];
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createRunnerGuardian: guardian.create,
+    createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
+    createFrameworkCli: (overrides) => ({ async main() {
+      overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
+      const { id } = await environments[0].guardian.prepare({});
+      await plant(join(config.runVolume, "guardian", id), target);
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" });
+      return 0;
+    } }),
+  }), 0);
+  const exit = await exitRecord(config);
+  assert.equal(exit.exitCode, 0);
+  assert.deepEqual(existsSync(join(config.runVolume, "hurdle")) ? await readdir(join(config.runVolume, "hurdle")) : [], []);
+  assert.doesNotMatch(JSON.stringify(exit), /controller-only/);
+  return exit;
+}
+
+test("a Guardian usage log that is a symlink fails the export closed", async (t) => {
+  const exit = await runWithPlantedLink(t, async (sessionDir, target) => {
+    await mkdir(sessionDir, { recursive: true });
+    await symlink(target, join(sessionDir, "model-usage.jsonl"));
+  });
+  assert.match(exit.exportError, /Guardian usage log is not a regular file/);
+});
+
+test("a Guardian session directory that is a symlink fails the export closed", async (t) => {
+  const exit = await runWithPlantedLink(t, async (sessionDir, target) => {
+    // A directory the Guardian does not own, holding a regular usage log.
+    const elsewhere = join(target, "..", "elsewhere");
+    await mkdir(elsewhere);
+    await writeFile(join(elsewhere, "model-usage.jsonl"), "{\"planted\":\"controller-only\"}\n");
+    await rm(sessionDir, { recursive: true, force: true });
+    await symlink(elsewhere, sessionDir);
+  });
+  assert.match(exit.exportError, /Guardian session directory is not a directory/);
+});
+
+test("a Guardian usage log that is a FIFO fails the export closed without blocking", async (t) => {
+  const exit = await runWithPlantedLink(t, async (sessionDir) => {
+    await mkdir(sessionDir, { recursive: true });
+    await execFileAsync("mkfifo", [join(sessionDir, "model-usage.jsonl")]);
+  });
+  assert.match(exit.exportError, /Guardian usage log is not a regular file/);
 });
 
 test("the sidecar containers stop when the controller's exit record appears", async (t) => {

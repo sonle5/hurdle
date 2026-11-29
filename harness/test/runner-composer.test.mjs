@@ -363,18 +363,19 @@ process.stdout.write(${JSON.stringify(rows.length ? JSON.stringify(rows) : "")})
   return client;
 }
 
-test("a stopped launcher exports Composer's usage rows for the run as composer-usage.jsonl", async (t) => {
+test("a stopped launcher exports Composer's usage rows for the run as composer/composer-usage.jsonl", async (t) => {
   const dirs = await pod(t);
   const fake = fakes(dirs);
-  const exportDir = join(dirs.root, "run", "hurdle");
+  // Composer's own record directory: <runVolume>/hurdle has one writer, the controller.
+  const exportDir = dirs.recordDir;
+  const controllerDir = join(dirs.root, "run", "hurdle");
   // An earlier Job's export on a reused run volume.
-  await mkdir(exportDir);
   await writeFile(join(exportDir, "composer-usage.jsonl"), "{\"earlier\":true}\n");
   // A row carrying the gateway token and the provider key, as a leak would.
   const sqlite3 = await usageClient(dirs, usageRows({ model: `gpt-5 ${TOKEN}`, session_id: "sk-provider-key" }));
   const stop = new AbortController();
   const started = Date.now();
-  const launcher = runComposerLauncher({ ...launcherInput(dirs, fake, stop.signal), exportDir, sqlite3 });
+  const launcher = runComposerLauncher({ ...launcherInput(dirs, fake, stop.signal), exportUsage: true, sqlite3 });
   t.after(() => { stop.abort(); return launcher.catch(() => {}); });
   await waitFor(join(dirs.recordDir, "ready.json"));
   assert.equal(existsSync(join(exportDir, "composer-usage.jsonl")), false, "an earlier Job's rows are cleared at start");
@@ -390,6 +391,7 @@ test("a stopped launcher exports Composer's usage rows for the run as composer-u
   const since = Number(argv[3].match(/created_at >= (\d+)/)[1]);
   assert.ok(Math.abs(since - Math.floor(started / 1000)) <= 1, argv[3]);
 
+  assert.equal(existsSync(controllerDir), false, "Composer writes nothing under <runVolume>/hurdle");
   const file = join(exportDir, "composer-usage.jsonl");
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   const text = await readFile(file, "utf8");

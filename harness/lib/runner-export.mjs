@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -10,7 +11,9 @@ import { openLocalResultStoreReader } from "./local-result-store-reader.mjs";
 const execFileAsync = promisify(execFile);
 
 // The runner pod's run records for nexus-compiler's evaluator, which copies
-// <runVolume>/hurdle into RUN_DIR/hurdle (docs/runner-pod.md, "Run records").
+// <runVolume>/hurdle (the controller's only) into RUN_DIR/hurdle, and
+// <runVolume>/composer/composer-usage.jsonl next to them (docs/runner-pod.md,
+// "Run records").
 export const CONTROLLER_EXPORTS = Object.freeze(["engine-calls.jsonl", "model-usage.jsonl", "transcript.jsonl"]);
 export const COMPOSER_EXPORT = "composer-usage.jsonl";
 
@@ -71,6 +74,32 @@ function assertSecrets(secrets) {
   }
 }
 
+// The guardian container writes guardian/, so a symlink there would make the
+// controller export a file the Guardian cannot read itself. Neither the log nor
+// the session directory is followed through a link: anything that is not a
+// regular file in a real directory fails the export closed. null when the
+// session wrote no log.
+async function readGuardianUsageLog(sessionDir) {
+  let handle;
+  try {
+    // O_NONBLOCK: a FIFO planted as the log would otherwise block the open,
+    // and the controller would never write its exit record.
+    handle = await open(join(sessionDir, "model-usage.jsonl"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    if (error.code === "ELOOP") throw new Error("a Guardian usage log is not a regular file");
+    throw error;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error("a Guardian usage log is not a regular file");
+    // O_NOFOLLOW covers the last path component only.
+    if (!(await lstat(sessionDir)).isDirectory()) throw new Error("a Guardian session directory is not a directory");
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
 // The controller's exports. Each is the source records, joined as JSONL:
 // - engine-calls.jsonl and transcript.jsonl: each Run's stored evidence, in Run
 //   creation order, so each Run's transcript is one whole segment from its
@@ -90,16 +119,13 @@ export async function exportRunRecords({ resultsRoot, guardianDir, sessionIds, s
   const usage = [];
   let session = 0;
   for (const id of sessionIds) {
-    try {
-      const log = await readFile(join(guardianDir, id, "model-usage.jsonl"));
-      // Each session's segment opens with its own row, so a reader splits the
-      // sessions without guessing from run_tokens_total, which restarts per session.
-      session += 1;
-      usage.push(Buffer.from(`${JSON.stringify({ event: "session_start", session })}\n`), log);
-    } catch (error) {
-      // A session that made no model call has no usage log.
-      if (error.code !== "ENOENT") throw error;
-    }
+    const log = await readGuardianUsageLog(join(guardianDir, id));
+    // A session that made no model call has no usage log.
+    if (!log) continue;
+    // Each session's segment opens with its own row, so a reader splits the
+    // sessions without guessing from run_tokens_total, which restarts per session.
+    session += 1;
+    usage.push(Buffer.from(`${JSON.stringify({ event: "session_start", session })}\n`), log);
   }
   const files = {
     "engine-calls.jsonl": joinLines(engineCalls),

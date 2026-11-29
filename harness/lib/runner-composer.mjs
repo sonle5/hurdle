@@ -82,10 +82,13 @@ const lostRouting = (ownership) => new Error(`Composer does not hold routing own
 // has shut down, and rejects when any start step fails or the sidecar exits.
 // Every failure withdraws the handoff and writes `exited.json` (no secret), so
 // the Guardian stops routing to Composer and the controller stops the run as
-// a platform stop. Once the sidecar has shut down after a start, Composer's
-// usage rows since the start are exported to `exportDir`.
+// a platform stop. With `exportUsage`, once the sidecar has shut down after a
+// start, Composer's usage rows since the start are exported to
+// `recordDir/composer-usage.jsonl`: Composer's own directory, never the
+// controller's `hurdle/`, so each side of the evaluator's spend check has one
+// writer.
 export async function runComposerLauncher({
-  binary, home, keyFile, endpoint, models, handoffDir, recordDir, exportDir,
+  binary, home, keyFile, endpoint, models, handoffDir, recordDir, exportUsage = false,
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
   sqlite3 = "sqlite3", startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
 }) {
@@ -96,7 +99,7 @@ export async function runComposerLauncher({
     rm(join(recordDir, "ready.json"), { force: true }),
     rm(join(recordDir, "exited.json"), { force: true }),
     rm(join(handoffDir, "handoff.json"), { force: true }),
-    exportDir ? clearExports(exportDir, [COMPOSER_EXPORT]) : null,
+    exportUsage ? clearExports(recordDir, [COMPOSER_EXPORT]) : null,
   ]);
   const since = Date.now();
   // Redacted from the export: the provider key and the gateway token.
@@ -215,8 +218,8 @@ export async function runComposerLauncher({
     // After the shutdown, so every request Composer logged is in its database.
     // A run reaches models only once the gateway token is known; without it
     // there is no usage to export.
-    if (exportDir && secrets.length === 2) {
-      await exportComposer({ home, since, exportDir, secrets, sqlite3 });
+    if (exportUsage && secrets.length === 2) {
+      await exportComposer({ home, since, exportDir: recordDir, secrets, sqlite3 });
     }
   }
 }
