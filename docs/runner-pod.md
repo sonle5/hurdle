@@ -100,6 +100,11 @@ Hurdle does.
 Every record (`ready.json`, `exited.json`, `exit.json`) carries the pod name
 (the containers share the pod's hostname). A reader ignores a record with
 another pod's name, so records left on a reused run volume are not trusted.
+A restarted container would share the pod name, so the controller and
+Composer clear their own records (and Composer its handoff) when they start.
+The pod spec must still set `restartPolicy: Never` and the Job
+`backoffLimit: 0`: a container restarted mid-run could otherwise read a
+record another container wrote before the restart.
 
 A controller that is SIGKILLed or OOM-killed writes no exit record, and the
 other containers keep running. The Job's `activeDeadlineSeconds` bounds that

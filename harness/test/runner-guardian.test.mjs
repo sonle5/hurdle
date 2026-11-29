@@ -162,3 +162,13 @@ test("the runner Guardian routes only model hosts Composer serves", () => {
   assert.equal(noAgent.TAE_EGRESS_TOKEN_CEILING, undefined, "a ceiling needs a model route");
   assert.equal(noAgent.TAE_EGRESS_USAGE_LOG, "/r/model-usage.jsonl");
 });
+
+test("the runner Guardian refuses to capture a model host, so the gateway token never leaves for it", () => {
+  const input = {
+    policy: { controlToken: "c", hosts: ["api.openai.com"], selectedResponseHeaders: {}, exchangeFacts: null, blockedRequests: [], substitutions: [], maxLifetimeMs: 1000,
+      agentCredentials: [{ surrogate: "s", hosts: ["api.openai.com"], headerNames: ["authorization"] }] },
+    handoff: { token: "gateway-token", proxy: { address: "127.0.0.1", port: 15721 } },
+    workDir: "/w", recordDir: "/r",
+  };
+  assert.throws(() => guardianProcessEnvironment(input), /cannot capture api\.openai\.com/);
+});

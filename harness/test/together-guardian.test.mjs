@@ -158,6 +158,23 @@ test("Together host Guardian's hard stop follows the sandbox lifetime", async (t
   assert.equal(proxyEnvironment.TAE_EGRESS_MAX_LIFETIME_S, String(15 * 60));
 });
 
+test("concurrent Together Guardians each get their own usage log under the operator's path", async (t) => {
+  const controller = createTogetherGuardianController({
+    findRuntime: await fakeMitmdump(t).then((runtime) => () => runtime),
+    startRelay: async () => ({ assertHealthy() {}, allowShutdown() {}, close() {} }),
+  });
+  process.env.TAE_EGRESS_USAGE_LOG = "/run/hurdle/model-usage.jsonl";
+  t.after(() => { delete process.env.TAE_EGRESS_USAGE_LOG; });
+  const first = await controller.prepare({ capture, ...credentials });
+  t.after(() => controller.close(first));
+  const second = await controller.prepare({ capture, ...credentials });
+  t.after(() => controller.close(second));
+  const usageLog = async (session) => JSON.parse(await readFile(join(session.directory, "env.json"), "utf8")).TAE_EGRESS_USAGE_LOG;
+  const paths = [await usageLog(first), await usageLog(second)];
+  assert.notEqual(paths[0], paths[1], "the Guardian opens its usage log exclusively");
+  for (const path of paths) assert.match(path, /^\/run\/hurdle\/model-usage\.hurdle-guardian-[^/]+\.jsonl$/);
+});
+
 test("Together host Guardian fails before allocation when its runtime is not installed", async () => {
   const controller = createTogetherGuardianController({ findRuntime: () => null });
   await assert.rejects(

@@ -151,6 +151,23 @@ test("the controller writes its exit record when Hurdle or the start fails", asy
   assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 1 });
 });
 
+test("a restarted controller clears its own earlier records before Hurdle starts", async (t) => {
+  const { config } = await runnerPod(t);
+  const records = join(config.runVolume, "controller");
+  // Same pod name: a container restart, which the pod check cannot tell apart.
+  await writeFile(join(records, "exit.json"), JSON.stringify({ pod: hostname(), exitCode: 0 }));
+  await writeFile(join(records, "platform-stop.json"), JSON.stringify({ code: "environment.platform-stopped", message: "earlier" }));
+  const seen = [];
+  await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: () => ({ async main() {
+      seen.push(existsSync(join(records, "exit.json")), existsSync(join(records, "platform-stop.json")));
+      return 0;
+    } }),
+  });
+  assert.deepEqual(seen, [false, false], "the sidecars would stop on the earlier exit record");
+});
+
 test("the sidecar containers stop when the controller's exit record appears", async (t) => {
   const { config } = await runnerPod(t);
   const stop = new AbortController();

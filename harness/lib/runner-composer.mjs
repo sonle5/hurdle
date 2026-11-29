@@ -85,6 +85,13 @@ export async function runComposerLauncher({
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
   startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
 }) {
+  // A restarted container shares the pod name, so its earlier records and
+  // handoff would pass the pod check: this start clears them first.
+  await Promise.all([
+    rm(join(recordDir, "ready.json"), { force: true }),
+    rm(join(recordDir, "exited.json"), { force: true }),
+    rm(join(handoffDir, "handoff.json"), { force: true }),
+  ]);
   const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
   // The binary is a positional parameter, never part of the script text. Its

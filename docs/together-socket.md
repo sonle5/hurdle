@@ -118,7 +118,9 @@ recorded in the run's integrity issues (`environment.connection-dropped`,
 `environment.connection-resumed`). A drop that lost work makes the run
 incomplete, and a clean one makes it unknown. If the pod cannot be reached
 within the window, the run ends as `environment.platform-stopped`: it was
-stopped by the platform, not by the Agent. Together's sandboxes do not reconnect.
+stopped by the platform, not by the Agent. Together's sandboxes do not reconnect:
+the server keeps the window only when the pod spec sets
+`HURDLE_SANDBOX_RECONNECT=1`.
 
 **Egress.** Every stream the server opens is one TCP connection the Agent made to
 the sandbox's loopback proxy port, carried verbatim: its first bytes are the

@@ -248,8 +248,9 @@ test("a cell gets its own CPU-node pod and talks to it through the port-forward"
   assert.equal(container.securityContext.privileged, undefined);
   assert.equal(pod.spec.volumes, undefined);
   assert.deepEqual(container.command, ["node", "/opt/hurdle/harness/bin/hurdle-sandbox-server.mjs"]);
-  assert.deepEqual(container.env.map(Object.keys), [["name", "value"]]);
-  assert.deepEqual(container.env.map((entry) => entry.name), ["HURDLE_SANDBOX_CONTROL_TOKEN"]);
+  assert.deepEqual(container.env.map(Object.keys), [["name", "value"], ["name", "value"]]);
+  assert.deepEqual(container.env.map((entry) => entry.name), ["HURDLE_SANDBOX_CONTROL_TOKEN", "HURDLE_SANDBOX_RECONNECT"]);
+  assert.equal(container.env[1].value, "1", "only the Kubernetes pod gets the reconnect window");
   // The cluster's own API token never reaches the pod.
   assert.doesNotMatch(JSON.stringify(pod), new RegExp(API_TOKEN));
 

@@ -4,7 +4,7 @@ import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, parse } from "node:path";
 
 import {
   asset,
@@ -103,8 +103,15 @@ export const STALE_GUARDIAN_DIRECTORY_MS = MAX_SANDBOX_LIFETIME_MS + LIFETIME_GR
 const GUARDIAN_DIRECTORY_PREFIX = "hurdle-guardian-";
 const OPERATOR_MODEL_POLICY = ["TAE_EGRESS_UPSTREAMS", "TAE_EGRESS_TOKEN_CEILING", "TAE_EGRESS_USAGE_LOG"];
 
-export function operatorModelPolicy(env = process.env) {
-  return Object.fromEntries(OPERATOR_MODEL_POLICY.filter((name) => env[name]).map((name) => [name, env[name]]));
+// Each Guardian opens its usage log exclusively, so the operator's path names
+// a family: every Guardian session writes `<name>.<session><ext>` beside it.
+export function operatorModelPolicy(env, session) {
+  const policy = Object.fromEntries(OPERATOR_MODEL_POLICY.filter((name) => env[name]).map((name) => [name, env[name]]));
+  if (policy.TAE_EGRESS_USAGE_LOG) {
+    const { dir, name, ext } = parse(policy.TAE_EGRESS_USAGE_LOG);
+    policy.TAE_EGRESS_USAGE_LOG = join(dir, `${name}.${session}${ext}`);
+  }
+  return policy;
 }
 
 // A Guardian directory holds the per-run CA key. Ones older than
@@ -254,9 +261,10 @@ export function createTogetherGuardianController({
             TAE_EGRESS_EXIT_WITH_CONTROLLER: "1",
             TAE_EGRESS_CLEANUP_DIR: directory,
             TAE_EGRESS_MAX_LIFETIME_S: String(Math.ceil((maxLifetimeMs + LIFETIME_GRACE_MS) / 1000)),
-            // Operator model routes, token ceiling and usage log, from this
-            // controller's own environment only; the Guardian validates them.
-            ...operatorModelPolicy(),
+            // Operator model routes, token ceiling and this session's usage
+            // log, from this controller's own environment only; the Guardian
+            // validates them.
+            ...operatorModelPolicy(process.env, basename(directory)),
           },
         });
         session.proxy.once("error", () => {});

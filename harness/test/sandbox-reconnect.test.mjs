@@ -8,7 +8,7 @@ import test from "node:test";
 import { rootCertificates } from "node:tls";
 
 import { createExecutionEnvelope } from "../lib/execution-envelope.mjs";
-import { createSandboxServer } from "../lib/execution-environments/sandbox-server.mjs";
+import { createSandboxServer, RECONNECT_WINDOW_MS, sandboxReconnectWindowMs } from "../lib/execution-environments/sandbox-server.mjs";
 import { createTogetherExecutionEnvironment } from "../lib/execution-environments/together.mjs";
 import { createTogetherSocketProvider } from "../lib/execution-environments/together-socket-provider.mjs";
 import { deriveRunTrust } from "../lib/run-trust.mjs";
@@ -144,4 +144,11 @@ process.stdout.write = (chunk, ...rest) => {
   const code = await new Promise((resolve) => child.once("exit", resolve));
   assert.equal(code, 0, stderr);
   assert.deepEqual(JSON.parse(stderr.trim().split("\n").at(-1)), { server: false, child: "false" });
+});
+
+test("only a Kubernetes pod's sandbox server keeps a reconnect window", () => {
+  // Together ends the sandbox with its connection; nothing reconnects there.
+  assert.equal(sandboxReconnectWindowMs({}), 0);
+  assert.equal(sandboxReconnectWindowMs({ HURDLE_SANDBOX_RECONNECT: "0" }), 0);
+  assert.ok(sandboxReconnectWindowMs({ HURDLE_SANDBOX_RECONNECT: "1" }) > RECONNECT_WINDOW_MS, "the server outwaits the controller");
 });

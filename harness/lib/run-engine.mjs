@@ -329,13 +329,13 @@ function observedEvidenceMetadata({ capturedAt, lifecyclePhase, provenance, trus
 }
 
 // The engine bridge's call log (engine-calls.jsonl), stored as lifecycle
-// evidence `engine-calls`. The bridge wrote it on the controller host, and its
-// argv holds only values the bridge allowed or pinned.
-async function persistEngineCalls(writer, runId, observed) {
+// evidence `engine-calls`. The bridge wrote it on the controller host; its
+// argv holds the Agent's words, which are redacted like the transcript.
+async function persistEngineCalls(writer, runId, observed, credentials, evidenceRedaction) {
   if (!observed.engineCalls) return {};
   const reference = await writer.putEvidence(runId, {
     kind: "canonical-evidence",
-    bytes: Buffer.from(observed.engineCalls),
+    bytes: redactTargetBytes(Buffer.from(observed.engineCalls), credentials, evidenceRedaction),
     mediaType: "application/x-ndjson",
     ...observedEvidenceMetadata({
       capturedAt: new Date().toISOString(),
@@ -859,7 +859,7 @@ async function runOne({
         prepared.snapshot.target.egress.blockedRequests,
         prepared.snapshot.target.egress.relevantHosts,
       );
-      const engineCalls = await persistEngineCalls(writer, id, observed);
+      const engineCalls = await persistEngineCalls(writer, id, observed, credentials, evidenceRedaction);
       const authorityFields = authorityRecordFields({
         snapshot: prepared.snapshot,
         checks: [],
@@ -1045,7 +1045,7 @@ async function runOne({
       prepared.snapshot.target.egress.blockedRequests,
       prepared.snapshot.target.egress.relevantHosts,
     );
-    const engineCalls = await persistEngineCalls(writer, id, observed);
+    const engineCalls = await persistEngineCalls(writer, id, observed, credentials, evidenceRedaction);
     const evaluatorArtifacts = artifacts.map((artifact) => {
       const sealed = artifactManifest.find(({ path }) => path === artifact.path);
       return {
@@ -1202,7 +1202,7 @@ async function runOne({
       evaluatorStatus: "blocked_by_evidence",
     });
     const evaluatorSourceEvidence = await captureEvaluatorSources();
-    const engineCalls = await persistEngineCalls(writer, id, error);
+    const engineCalls = await persistEngineCalls(writer, id, error, credentials, evidenceRedaction);
     const completed = deepFreeze({
       ...base,
       revision: 2,

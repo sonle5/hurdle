@@ -178,6 +178,33 @@ test("an engine bridge serves the Agent's calls during the run and its log is re
   // The bridge is closed before the sandbox is disposed.
   assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).refused, "in-flight");
 });
+test("a retried attempt does not get the engine budget again", async () => {
+  let engine = null;
+  const refusals = [];
+  const f = fixture({
+    engineBridge: {
+      profile: "setup",
+      command: [process.execPath, join(import.meta.dirname, "fixtures", "fake-nexus-compiler.mjs")],
+      env: { PATH: process.env.PATH },
+      pins: { root: "/runs/r1", task: "/rows/t/task.json", startRoot: "/rows/t", modelDir: "/models/m",
+        runtime: "kubernetes", traces: "/rows/t/traces.jsonl", agentx: "/rows/t/agentx" },
+      budgetHours: 1,
+    },
+    async acquire() {
+      return { sandboxId: "controlled-sandbox", attachEngine(bridge) { engine = bridge; } };
+    },
+    async run(_resource, { onStdout }) {
+      refusals.push((await engine.call({ argv: ["lock", "--measure", "--hours", "1"], stdin: Buffer.alloc(0) })).refused);
+      onStdout("done\n");
+      const now = new Date().toISOString();
+      return { exitCode: 0, signal: null, timedOut: false, quiescent: true, spawnError: null,
+        startedAt: now, endedAt: now, durationMs: 1 };
+    },
+  });
+  await f.environment.execute(envelope());
+  await f.environment.execute(envelope());
+  assert.deepEqual(refusals, [null, "budget"]);
+});
 test("a coordinator failure carries the engine calls made before it", async () => {
   let engine = null;
   const defect = new Error("coordinator defect");

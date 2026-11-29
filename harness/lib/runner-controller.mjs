@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -140,6 +140,9 @@ export async function runRunnerController(config, {
 } = {}) {
   const records = recordDir(config, "controller");
   await mkdir(records, { recursive: true });
+  // A restarted container shares the pod name, so its earlier records would
+  // pass the pod check: this start clears them first.
+  await Promise.all(["exit.json", "platform-stop.json"].map((name) => rm(join(records, name), { force: true })));
   let exitCode = 1;
   try {
     exitCode = await runHurdle(config, records, {

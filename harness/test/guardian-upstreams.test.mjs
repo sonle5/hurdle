@@ -492,10 +492,10 @@ test("the controller passes only the operator's model policy variables to the Gu
     TAE_EGRESS_USAGE_LOG: "/run/hurdle/model-usage.jsonl",
     TAE_EGRESS_SUBSTITUTIONS: "[]",
     OPENAI_API_KEY: "host-only",
-  }), {
+  }, "hurdle-guardian-a1"), {
     TAE_EGRESS_UPSTREAMS: upstreams,
     TAE_EGRESS_TOKEN_CEILING: "2000000",
-    TAE_EGRESS_USAGE_LOG: "/run/hurdle/model-usage.jsonl",
+    TAE_EGRESS_USAGE_LOG: "/run/hurdle/model-usage.hurdle-guardian-a1.jsonl",
   });
-  assert.deepEqual(operatorModelPolicy({}), {});
+  assert.deepEqual(operatorModelPolicy({}, "hurdle-guardian-a1"), {});
 });

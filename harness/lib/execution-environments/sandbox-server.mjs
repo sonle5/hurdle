@@ -31,6 +31,14 @@ const PING_INTERVAL_MS = 20_000;
 // How long a controller whose connection dropped keeps trying to reconnect.
 // The sandbox server waits a minute longer, so the controller gives up first.
 export const RECONNECT_WINDOW_MS = 5 * 60_000;
+// Only a Kubernetes pod reconnects: its pod spec sets this variable. Together
+// ends a sandbox with its controller's connection.
+export const RECONNECT_ENV = "HURDLE_SANDBOX_RECONNECT";
+
+// The sandbox server's own window, longer than the controller's.
+export function sandboxReconnectWindowMs(env) {
+  return env[RECONNECT_ENV] === "1" ? RECONNECT_WINDOW_MS + 60_000 : 0;
+}
 
 // X-Sandbox-CA carries the Guardian CA as the base64 body of its PEM, since a
 // header value cannot hold the PEM's line breaks.

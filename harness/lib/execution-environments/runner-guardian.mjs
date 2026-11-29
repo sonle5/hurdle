@@ -170,8 +170,11 @@ export function guardianProcessEnvironment({ policy, handoff, workDir, recordDir
   const agentCredentials = policy.agentCredentials ?? [];
   if (agentCredentials.length > 0 && !validHandoff(handoff)) throw new Error("Composer handoff is invalid");
   const captureHosts = new Set(policy.hosts);
-  const modelHosts = [...new Set(agentCredentials.flatMap(({ hosts }) => hosts))].filter((host) => !captureHosts.has(host));
+  const modelHosts = [...new Set(agentCredentials.flatMap(({ hosts }) => hosts))];
   for (const host of modelHosts) {
+    // A captured host keeps its capture route to the real host, so the gateway
+    // token swapped in there would leave the pod.
+    if (captureHosts.has(host)) throw new Error(`the runner Guardian cannot capture ${host}, an Agent model host`);
     if (!Object.hasOwn(COMPOSER_ROUTES, host)) throw new Error(`the runner Guardian has no Composer route for ${host}`);
   }
   const proxyHost = handoff && isIP(handoff.proxy?.address ?? "") === 6 ? `[${handoff.proxy.address}]` : handoff?.proxy?.address;

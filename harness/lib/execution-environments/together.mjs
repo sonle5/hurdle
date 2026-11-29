@@ -12,7 +12,7 @@ import {
 } from "../execution-progress.mjs";
 import { deepFreeze, RunSelectionInputError } from "../run-model.mjs";
 import { createTogetherSocketProvider } from "./together-socket-provider.mjs";
-import { createEngineBridge, normalizeEngineBridgeConfig } from "./engine-bridge.mjs";
+import { createEngineBridge, createEngineBudget } from "./engine-bridge.mjs";
 import { randomBytes } from "node:crypto";
 import { sealCredentialBindings } from "../sealed-credential-delivery.mjs";
 import {
@@ -249,7 +249,8 @@ export function createGuardedSandboxEnvironment({
   // (engine-bridge.mjs); null serves no engine calls.
   engineBridge = null,
 }) {
-  if (engineBridge !== null) normalizeEngineBridgeConfig(engineBridge);
+  // One budget for every execution, retries included.
+  const engineBudget = engineBridge === null ? null : createEngineBudget(engineBridge);
   if (typeof entropy !== "function")
     throw new TypeError(`${label} Execution Environment entropy must be a function`);
   if (["prepare", "attach", "seal"].some((method) => typeof guardian?.[method] !== "function"))
@@ -390,7 +391,7 @@ export function createGuardedSandboxEnvironment({
             if (engineBridge !== null) {
               if (typeof resource.attachEngine !== "function")
                 throw new TypeError(`${label} provider cannot serve engine calls`);
-              bridge = createEngineBridge(engineBridge);
+              bridge = createEngineBridge(engineBridge, { budget: engineBudget });
               resource.attachEngine(bridge);
             }
             active(envelope.signal);

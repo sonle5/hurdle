@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { Duplex } from "node:stream";
 
 import { deepFreeze, RunSelectionInputError } from "../run-model.mjs";
-import { RECONNECT_WINDOW_MS } from "./sandbox-server.mjs";
+import { RECONNECT_ENV, RECONNECT_WINDOW_MS } from "./sandbox-server.mjs";
 import { MAX_FRAME_BYTES } from "./sandbox-socket-protocol.mjs";
 import { createGuardedSandboxEnvironment } from "./together.mjs";
 import { MAX_SANDBOX_LIFETIME_MS } from "./together-guardian.mjs";
@@ -191,7 +191,8 @@ function podManifest({ name, image, nodeSelector, maxLifetimeMs, cpu, memory, ep
         // presents, so only this controller can resume the pod's socket.
         // Anyone who can read pods in the namespace can read it while the pod
         // lives; it opens only this pod's one-at-a-time socket.
-        env: [{ name: "HURDLE_SANDBOX_CONTROL_TOKEN", value: controlToken }],
+        // The reconnect window is this pod's alone; Together does not reconnect.
+        env: [{ name: "HURDLE_SANDBOX_CONTROL_TOKEN", value: controlToken }, { name: RECONNECT_ENV, value: "1" }],
         ports: [{ containerPort: SANDBOX_PORT }],
         // Requests equal limits: the pod is never the first evicted, and an
         // Agent cannot take more of a shared node, its disk included, than

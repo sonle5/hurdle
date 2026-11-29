@@ -269,7 +269,13 @@ function stopChild(child) {
   child.once("exit", () => clearTimeout(timer));
 }
 
-export function createEngineBridge(settings, { spawnProcess = spawn, now = () => new Date() } = {}) {
+// The hours one environment's bridges share, so a retried attempt cannot
+// book the budget again.
+export function createEngineBudget(settings) {
+  return { remainingHours: normalizeEngineBridgeConfig(settings).budgetHours };
+}
+
+export function createEngineBridge(settings, { spawnProcess = spawn, now = () => new Date(), budget = createEngineBudget(settings) } = {}) {
   const config = normalizeEngineBridgeConfig(settings);
   const lines = [];
   let logBytes = 0;
@@ -279,7 +285,6 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
   const inFlight = new Set();
   const children = new Set();
   let lastStatusAt = null;
-  let remainingHours = config.budgetHours;
   let closed = false;
 
   function append(entry) {
@@ -348,12 +353,12 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
       return refuse("budget", verb, resolved.argv);
     // With a budget, a GPU session must name its hours: one without them
     // would run unbudgeted on any runner that does not book.
-    if (remainingHours !== null && (resolved.hours === null ? resolved.gpu : resolved.hours > remainingHours))
+    if (budget.remainingHours !== null && (resolved.hours === null ? resolved.gpu : resolved.hours > budget.remainingHours))
       return refuse("budget", verb, resolved.argv);
     if (verb === "status") lastStatusAt = startedMs;
     // Hours are spent when the call starts: the GPU session is booked whether
     // or not the call later succeeds.
-    if (resolved.hours !== null && remainingHours !== null) remainingHours -= resolved.hours;
+    if (resolved.hours !== null && budget.remainingHours !== null) budget.remainingHours -= resolved.hours;
     inFlight.add(verb);
     reserved += lineBytes;
     try {
@@ -507,7 +512,7 @@ export function createEngineBridge(settings, { spawnProcess = spawn, now = () =>
     call,
     handle,
     log: () => Buffer.from(lines.join("")),
-    get remainingHours() { return remainingHours; },
+    get remainingHours() { return budget.remainingHours; },
     // Stops every call still running and waits for their processes to exit.
     async close() {
       closed = true;

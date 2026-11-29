@@ -1531,6 +1531,37 @@ test("engine calls made before the Execution Environment throws are still stored
   assert.equal(Buffer.from(await store.readEvidence(reference, { maxBytes: 4096 })).toString("utf8"), log);
 });
 
+test("engine calls are stored with Task credentials redacted", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "tae-starter-engine-calls-redacted-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const secret = "engine-call-argv-secret-value";
+  const runPlan = await initializeStarterRunPlanFixture(root, {
+    mutateDefinition(definition) {
+      definition.credentialRequirements.TARGET_SECRET = { minimumScopes: ["project"], delivery: { kind: "environment" } };
+      definition.tasks["copy-message"].credentialRequirements = ["TARGET_SECRET"];
+    },
+  });
+  const store = await openLocalResultStore({ root: join(root, "results") });
+  const local = createLocalExecutionEnvironment();
+  // The Agent's words reach the bridge's argv, so a credential can too.
+  const log = `${JSON.stringify({ v: 1, seq: 1, verb: "submit", argv: ["--note", secret] })}\n`;
+  const engine = createRunEngine({
+    resultStore: store,
+    agentAdapter: createHermeticProcessAdapter(writeHermeticAgentScript(root)),
+    executionEnvironment: {
+      ...local,
+      async execute(input) {
+        return { ...(await local.execute(input)), engineCalls: Buffer.from(log) };
+      },
+    },
+  });
+  const [run] = (await engine.run({ runPlan, credentials: { TARGET_SECRET: secret } })).runs;
+  const record = await store.getRun(run.id);
+  const stored = Buffer.from(await store.readEvidence(record.evidence.lifecycle["engine-calls"], { maxBytes: 4096 })).toString("utf8");
+  assert.doesNotMatch(stored, /engine-call-argv-secret/);
+  assert.match(stored, /<REDACTED>/);
+});
+
 test("Agent Adapter contract defects reject instead of becoming normal incompletes", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "tae-starter-adapter-defect-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

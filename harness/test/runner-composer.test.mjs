@@ -227,6 +227,23 @@ test("a sidecar that ignores the shutdown frame and SIGTERM is killed", async (t
   await launcher;
 });
 
+test("a restarted Composer container clears its earlier records and handoff before starting", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  // Same pod name: a container restart, which the pod check cannot tell apart.
+  await writeFile(join(dirs.recordDir, "ready.json"), JSON.stringify({ pod: hostname(), version: "3.16.7", schemaVersion: 32 }));
+  await writeFile(join(dirs.recordDir, "exited.json"), JSON.stringify({ pod: hostname(), reason: "earlier" }));
+  await writeFile(join(dirs.handoffDir, "handoff.json"), JSON.stringify({ token: "stale-token", proxy: { address: "127.0.0.1", port: 1 } }));
+  let stale;
+  fake.spawnProcess = (command, args, options) => {
+    stale = ["ready.json", "exited.json"].filter((name) => existsSync(join(dirs.recordDir, name)))
+      .concat(existsSync(join(dirs.handoffDir, "handoff.json")) ? ["handoff.json"] : []);
+    return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
+  };
+  await assert.rejects(runComposerLauncher({ ...launcherInput(dirs, fake), startTimeoutMs: 200, shutdownGraceMs: 50 }), /did not start within/);
+  assert.deepEqual(stale, []);
+});
+
 test("a sidecar that never sends a frame fails within the start deadline", async (t) => {
   const dirs = await pod(t);
   const fake = fakes(dirs);
