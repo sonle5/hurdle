@@ -119,13 +119,14 @@ whole (a sibling, then a rename).
 | File | Writer | Source |
 | --- | --- | --- |
 | `engine-calls.jsonl` | controller | each complete Run's `engine-calls` lifecycle evidence |
-| `transcript.jsonl` | controller | each complete Run's transcript evidence (the Agent's JSONL transcript) |
+| `transcript.jsonl` | controller | each complete Run's transcript evidence (the Agent's JSONL transcript); absent when no Run stored one |
 | `model-usage.jsonl` | controller | each Guardian session's `model-usage.jsonl` |
 | `composer-usage.jsonl` | composer | Composer's `proxy_request_logs` rows (build contract §3) |
 
 The controller writes its three files after Hurdle returns or throws, and
 before the exit record, which stops the other containers. Each file is the
-source records' lines, unchanged and concatenated:
+source records' lines, unchanged and joined as JSONL (a record without a final
+newline still ends its own lines):
 
 - `engine-calls.jsonl` and `transcript.jsonl`: the complete Runs in the local
   Result Store that this controller start created, oldest first. A Run created
@@ -133,11 +134,35 @@ source records' lines, unchanged and concatenated:
   Task has one Run.
 - `model-usage.jsonl`: each Guardian session's usage log, in the order the
   controller started the sessions. A session that made no model call has no
-  log and adds nothing. Each line keeps its own `run_tokens_total`, so the
-  evaluator's "last line" is the last session's count.
+  log and adds nothing.
 
-A platform stop starts no run and exports nothing. A failed export is logged
-as `runner.export-failed` and the exit record is still written.
+### More than one Run or Guardian session
+
+A Suite with several Tasks, repeats or retries has several Runs, and each Run
+has its own Guardian session. The files keep each source whole and in order,
+so a reader splits them back:
+
+- `transcript.jsonl` is one segment per Run that stored a transcript. Each
+  segment is that Run's whole transcript: it starts with the Agent's session
+  frame (Codex `{"type":"thread.started"}`, Claude Code
+  `{"type":"system","subtype":"init"}`, dsh `{"type":"session"}`) and ends with
+  the Agent's closing frame (Codex `turn.completed`, Claude Code `result`, dsh
+  `final`). A new session frame starts a new segment. Tool call ids are the
+  Agent's own and restart in every session (Codex numbers items from `item_0`),
+  so a reader dedupes call ids within a segment only. A Run whose transcript
+  did not decode stored none and adds no segment; when no Run stored one, the
+  file is not written, and the evaluator scores without a transcript.
+- `model-usage.jsonl` is one block per Guardian session. Each session's
+  `run_tokens_total` starts again from 0, so the line before a drop in
+  `run_tokens_total` is the end of a session. The run's Guardian total is the
+  sum of each session's final `run_tokens_total`, not the file's last line.
+- `engine-calls.jsonl` is one block per Run, in Run order.
+
+A platform stop starts no run and exports nothing. The controller reads every
+record before it writes any file, and a failed export fails closed: it is
+logged as `runner.export-failed`, the exit record is still written and carries
+the error as `exportError` (no record content), and the controller writes none
+of its three files, so the evaluator refuses the run.
 
 The composer container writes `composer-usage.jsonl` after its sidecar has
 shut down on the exit record, so every request Composer logged is in its
@@ -148,7 +173,16 @@ contract row: `v`, `request_id`, `session_id`, `created_at` (ISO 8601),
 name), `model`, the four token counts, `total_cost_usd` (a number) and
 `status_code`. Nothing else in the row is exported. The pod's Composer serves
 one run, so the rows are one proxy session; the evaluator refuses rows of more
-than one session. A launcher that never got the gateway token exports nothing.
+than one session. Only rows Composer's proxy logged are read
+(`data_source` is `proxy`, or unset in older databases); rows Composer
+imported from session logs would count a request twice. A launcher that never
+got the gateway token exports nothing.
+
+A restarted composer container exports only the rows since its own restart, so
+its `composer-usage.jsonl` misses the earlier requests. The pod spec's
+`restartPolicy: Never` prevents that; if it happens anyway, the evaluator
+should refuse the run, and its Guardian-against-Composer usage check fails
+closed because the Guardian's total is higher.
 
 Every start clears its own exports first: the files carry no pod name, so a
 restarted container or a reused run volume could otherwise pass an earlier
@@ -160,6 +194,15 @@ provider key and the gateway token. Redaction is Hurdle's evidence redaction
 (`<REDACTED>`, also for an 8-character prefix and the JSON-escaped form), so a
 line without a secret is copied unchanged. The transcript and engine calls are
 already redacted when Hurdle stores them.
+
+The projected ServiceAccount token rotates during a run, so the controller
+reads it when it starts and again at export, and redacts both values. A token
+file that cannot be read or is empty at either point fails the export closed;
+it is never treated as an empty secret. Because redaction also matches an
+8-character prefix, a secret shorter than 8 characters would rewrite text all
+over a file: such a secret fails the export closed too, and the Composer
+launcher refuses a provider key shorter than 8 characters before Composer gets
+it, as a failed start.
 
 ## Run config
 

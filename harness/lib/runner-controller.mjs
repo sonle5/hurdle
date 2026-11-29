@@ -150,6 +150,9 @@ export async function runRunnerController(config, {
   await Promise.all(["exit.json", "platform-stop.json"].map((name) => rm(join(records, name), { force: true })));
   await clearExports(exportDir(config), CONTROLLER_EXPORTS);
   const since = Date.now();
+  // The projected token rotates during a run, so the token at start and the
+  // token at export are both redacted. An unreadable token is kept as its error.
+  const startToken = await readServiceAccountToken(config).catch((error) => error);
   const run = { started: false, sessions: [] };
   let exitCode = 1;
   try {
@@ -159,28 +162,46 @@ export async function runRunnerController(config, {
     return exitCode;
   } finally {
     // Before the exit record, which stops the other containers. A failed
-    // export is reported and the exit record is still written.
+    // export is recorded in the exit record, which is still written.
+    let exportError;
     if (run.started) {
-      await exportControllerRecords(config, records, run, since).catch((error) => {
-        io.stderr?.write(`hurdle-runner [runner.export-failed] ${error.message}\n`);
-      });
+      try {
+        await exportControllerRecords(config, records, run, since, startToken);
+      } catch (error) {
+        // fs and export errors name paths and codes, never a record's content.
+        exportError = error.message;
+        io.stderr?.write(`hurdle-runner [runner.export-failed] ${exportError}\n`);
+      }
     }
-    await writeJson(join(records, "exit.json"), { pod, exitCode });
+    await writeJson(join(records, "exit.json"), { pod, exitCode, ...(exportError ? { exportError } : {}) });
   }
 }
 
-async function exportControllerRecords(config, records, run, since) {
+async function readServiceAccountToken(config) {
+  let token;
+  try {
+    token = (await readFile(config.cluster.tokenFile, "utf8")).trim();
+  } catch (error) {
+    throw new Error(`the ServiceAccount token could not be read (${error.code ?? "error"}), so the records cannot be redacted`);
+  }
+  if (!token) throw new Error("the ServiceAccount token is empty, so the records cannot be redacted");
+  return token;
+}
+
+// Fails closed: without every secret the controller holds, nothing is exported.
+async function exportControllerRecords(config, records, run, since, startToken) {
   // The secrets the controller holds: its ServiceAccount token and each
   // Guardian session's control token. The credentials it hands Hurdle are
   // stand-ins.
-  const serviceAccountToken = (await readFile(config.cluster.tokenFile, "utf8").catch(() => "")).trim();
+  if (startToken instanceof Error) throw startToken;
+  const exportToken = await readServiceAccountToken(config);
   await exportRunRecords({
     resultsRoot: join(records, "results"),
     guardianDir: recordDir(config, "guardian"),
     sessionIds: run.sessions.map(({ id }) => id),
     since,
     dir: exportDir(config),
-    secrets: [serviceAccountToken, ...run.sessions.map(({ controlToken }) => controlToken)],
+    secrets: [startToken, exportToken, ...run.sessions.map(({ controlToken }) => controlToken)],
   });
 }
 

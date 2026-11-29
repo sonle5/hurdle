@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +46,7 @@ async function runnerPod(t, overrides = {}) {
     ...overrides,
   };
   await mkdir(join(root, "kube"));
+  await writeFile(config.cluster.tokenFile, "eyJpod-sa-token-default-0123456789\n");
   const configPath = join(root, "runner.json");
   await writeFile(configPath, JSON.stringify(config));
   return { root, config, configPath };
@@ -195,7 +196,8 @@ async function seedRun(root, { id, createdAt, transcript, engineCalls }) {
     return { ...base, runId: id, key, sizeBytes: bytes.length, sha256: `sha256:${key}` };
   };
   const transcriptReference = complete.evidence.transcript;
-  complete.evidence.transcript = await blob(transcript, transcriptReference);
+  // A transcript that failed to decode is stored as null.
+  complete.evidence.transcript = transcript === null ? null : await blob(transcript, transcriptReference);
   complete.evidence.lifecycle = {
     "engine-calls": await blob(engineCalls, { ...transcriptReference, provenance: "controller_engine_bridge", producer: "controller" }),
   };
@@ -216,6 +218,11 @@ function fakeGuardian(ids) {
     create: () => ({ async prepare() { return sessions[next++]; }, async attach() {}, async seal() {}, async close() {} }),
   };
 }
+
+// A complete transcript as each Agent Adapter stores it: the session frame,
+// the frames between, the closing frame.
+const claudeTranscript = (...frames) => ["{\"type\":\"system\",\"subtype\":\"init\"}", ...frames, "{\"type\":\"result\"}"].map((line) => `${line}\n`).join("");
+const codexTranscript = (...frames) => ["{\"type\":\"thread.started\"}", ...frames, "{\"type\":\"turn.completed\"}"].map((line) => `${line}\n`).join("");
 
 const usageLine = (fields) => `${JSON.stringify({ kind: "model-usage", v: 1, host: "api.openai.com", status: 200, ...fields })}\n`;
 
@@ -238,8 +245,9 @@ test("the controller exports the run's engine calls, Guardian usage and transcri
   // The source records carry the controller's secrets: the pod's ServiceAccount
   // token and a Guardian session's control token.
   const leaking = usageLine({ at: "2026-11-29T10:00:03Z", run_tokens_total: 300, request_id: first.controlToken, note: serviceAccountToken });
-  const transcript1 = "{\"type\":\"turn\",\"n\":1}\n";
-  const transcript2 = `{"type":"turn","n":2,"text":"${second.controlToken}"}\n`;
+  // The fixture's Agent is Claude Code: each transcript opens with its init frame and closes with its result.
+  const transcript1 = claudeTranscript("{\"type\":\"assistant\",\"n\":1}");
+  const transcript2 = claudeTranscript(`{"type":"assistant","n":2,"text":"${second.controlToken}"}`);
   const calls1 = "{\"v\":1,\"seq\":0,\"verb\":\"submit\"}\n";
   const calls2 = "{\"v\":1,\"seq\":0,\"verb\":\"status\"}\n";
 
@@ -291,7 +299,7 @@ test("the controller exports the run's engine calls, Guardian usage and transcri
     }
   }
   assert.deepEqual(JSON.parse(usage.split("\n")[2]), { ...JSON.parse(leaking), request_id: "<REDACTED>", note: "<REDACTED>" });
-  assert.deepEqual(JSON.parse(transcript.split("\n")[1]), { type: "turn", n: 2, text: "<REDACTED>" });
+  assert.deepEqual(JSON.parse(transcript.split("\n")[4]), { type: "assistant", n: 2, text: "<REDACTED>" });
   assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 0 });
 });
 
@@ -317,6 +325,130 @@ test("a platform stop exports nothing: no run started", async (t) => {
   const cli = fakeCli();
   assert.equal(await runRunnerController(config, { env: {}, createFrameworkCli: cli.createFrameworkCli }), 1);
   assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+});
+
+// Hurdle's run, as a fake CLI: `work` stores the run's records.
+const hurdleRun = (work) => () => ({ async main() { await work(); return 0; } });
+const exitRecord = async (config) => JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8"));
+
+test("no transcript.jsonl is written when no Run stored a transcript", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  // The Agent's output did not decode, so the Run stored its engine calls but no transcript.
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(() => seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: null, engineCalls: "{\"v\":1}\n" })),
+  }), 0);
+  const exported = join(config.runVolume, "hurdle");
+  // The evaluator reads transcript.jsonl only when it exists, and refuses an empty one.
+  assert.equal(existsSync(join(exported, "transcript.jsonl")), false);
+  assert.equal(await readFile(join(exported, "engine-calls.jsonl"), "utf8"), "{\"v\":1}\n");
+  assert.equal(await readFile(join(exported, "model-usage.jsonl"), "utf8"), "");
+});
+
+test("each Run's transcript is one whole segment of transcript.jsonl, from its session frame to its closing frame", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  // Codex numbers its items from item_0 in every thread, so two Runs share call ids.
+  const call = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"command_execution\",\"command\":\"ls\"}}";
+  // A stored transcript without a final newline still ends before the next Run's session frame.
+  const first = codexTranscript(call).trimEnd();
+  const second = codexTranscript(call);
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(async () => {
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: first, engineCalls: "" });
+      await seedRun(results, { id: RUN_SECOND, createdAt: new Date(Date.now() + 1000).toISOString(), transcript: second, engineCalls: "" });
+    }),
+  }), 0);
+  const lines = (await readFile(join(config.runVolume, "hurdle", "transcript.jsonl"), "utf8")).split("\n");
+  assert.equal(lines.pop(), "", "the file ends with a newline");
+  const frames = lines.map((line) => JSON.parse(line).type);
+  assert.deepEqual(frames, ["thread.started", "item.completed", "turn.completed", "thread.started", "item.completed", "turn.completed"]);
+});
+
+test("an unreadable ServiceAccount token fails the export closed and records the error in the exit record", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  await rm(config.cluster.tokenFile);
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(() => seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" })),
+  }), 0);
+  // Without the token the records cannot be redacted, so none is exported.
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+  const exit = await exitRecord(config);
+  assert.equal(exit.exitCode, 0);
+  assert.match(exit.exportError, /ServiceAccount token could not be read \(ENOENT\)/);
+});
+
+test("an empty ServiceAccount token fails the export closed and records the error in the exit record", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  await writeFile(config.cluster.tokenFile, "\n");
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(() => seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" })),
+  }), 0);
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+  assert.match((await exitRecord(config)).exportError, /ServiceAccount token is empty/);
+});
+
+test("a token rotated during the run is redacted with the token read at start", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  const before = "eyJrunner-sa-token-before-0123456789";
+  const after = "eyJ0rotated-sa-token-after-9876543210";
+  await writeFile(config.cluster.tokenFile, `${before}\n`);
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(async () => {
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: `{"v":1,"before":"${before}","after":"${after}"}\n` });
+      // The kubelet rotates the projected token.
+      await writeFile(config.cluster.tokenFile, `${after}\n`);
+    }),
+  }), 0);
+  const calls = JSON.parse(await readFile(join(config.runVolume, "hurdle", "engine-calls.jsonl"), "utf8"));
+  assert.deepEqual(calls, { v: 1, before: "<REDACTED>", after: "<REDACTED>" });
+});
+
+test("a secret shorter than 8 characters fails the export closed rather than redacting text all over the file", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  await writeFile(config.cluster.tokenFile, "1\n");
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(() => seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"n\":1}\n" })),
+  }), 0);
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+  const { exportError } = await exitRecord(config);
+  assert.match(exportError, /shorter than 8 characters/);
+  assert.doesNotMatch(exportError, /"1"/);
+});
+
+test("a failed export still writes the exit record, with the error and no partial export", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  const guardian = fakeGuardian(["a".repeat(32)]);
+  const environments = [];
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createRunnerGuardian: guardian.create,
+    createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
+    createFrameworkCli: (overrides) => ({ async main() {
+      overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
+      const { id } = await environments[0].guardian.prepare({});
+      // A usage log the controller cannot read.
+      await mkdir(join(config.runVolume, "guardian", id, "model-usage.jsonl"), { recursive: true });
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" });
+      return 0;
+    } }),
+  }), 0);
+  // The sidecars stop on the exit record, so it is written whatever the export did.
+  const exit = await exitRecord(config);
+  assert.deepEqual({ pod: exit.pod, exitCode: exit.exitCode }, { pod: hostname(), exitCode: 0 });
+  assert.match(exit.exportError, /EISDIR/);
+  assert.deepEqual(existsSync(join(config.runVolume, "hurdle")) ? await readdir(join(config.runVolume, "hurdle")) : [], []);
 });
 
 test("the sidecar containers stop when the controller's exit record appears", async (t) => {

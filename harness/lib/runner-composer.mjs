@@ -154,6 +154,9 @@ export async function runComposerLauncher({
     };
     const before = await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
     const apiKey = (await readFile(keyFile, "utf8")).trim();
+    // The export redacts the key by its 8-character prefix too, so a shorter
+    // key would rewrite matching text all over it.
+    if (apiKey.length < 8) throw new Error("the provider key is shorter than 8 characters");
     secrets.push(apiKey);
     const created = await invoke("create_codex_gateway_provider", {
       input: { displayName: "Hurdle runner", endpoint, apiKey, models },

@@ -299,6 +299,23 @@ test("the gateway token must be a Composer gateway token", async (t) => {
   assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
 });
 
+test("a provider key shorter than 8 characters stops the launcher before Composer gets it", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  // Redacting a short key would rewrite matching text all over the usage export.
+  await writeFile(dirs.keyFile, "sk-1\n");
+  const stop = new AbortController();
+  const launcher = runComposerLauncher(launcherInput(dirs, fake, stop.signal));
+  t.after(() => { stop.abort(); return launcher.catch(() => {}); });
+  await assert.rejects(Promise.race([launcher, waitFor(join(dirs.recordDir, "ready.json"))]), (error) => {
+    assert.match(error.message, /provider key is shorter than 8 characters/);
+    assert.doesNotMatch(error.message, /sk-1/);
+    return true;
+  });
+  assert.equal(fake.invoked.some(({ command }) => command === "create_codex_gateway_provider"), false);
+  assert.equal(existsSync(join(dirs.handoffDir, "handoff.json")), false);
+});
+
 test("the gateway token database is found under the Composer home", async (t) => {
   const dirs = await pod(t);
   assert.equal(await gatewayTokenDatabase(dirs.home), null);
@@ -367,6 +384,8 @@ test("a stopped launcher exports Composer's usage rows for the run as composer-u
   const argv = JSON.parse(await readFile(join(dirs.root, "sqlite3.argv"), "utf8"));
   assert.deepEqual(argv.slice(0, 3), ["-readonly", "-json", join(dirs.home, ".nexus-composer", "nexus-composer.db")]);
   assert.match(argv[3], /FROM proxy_request_logs/);
+  // Only the rows Composer's proxy logged: imported session-log rows would count twice.
+  assert.match(argv[3], /COALESCE\(l\.data_source, 'proxy'\) = 'proxy'/);
   // The run window starts when the launcher did.
   const since = Number(argv[3].match(/created_at >= (\d+)/)[1]);
   assert.ok(Math.abs(since - Math.floor(started / 1000)) <= 1, argv[3]);

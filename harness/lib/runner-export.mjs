@@ -50,17 +50,39 @@ async function readAll(reader, refs) {
   for (const reference of refs) {
     chunks.push(await reader.readEvidence(reference, { maxBytes: Math.max(1, reference.sizeBytes) }));
   }
-  return Buffer.concat(chunks);
+  return chunks;
 }
 
-// The controller's exports. Each is the source records' bytes, concatenated:
+// Source records joined as JSONL: a record without a final newline still ends
+// before the next one starts.
+const joinLines = (chunks) => Buffer.concat(chunks.filter((chunk) => chunk.length > 0).flatMap((chunk) => (
+  chunk.at(-1) === 0x0a ? [chunk] : [chunk, Buffer.from("\n")]
+)));
+
+// Redaction also matches a secret's 8-character prefix, so a shorter secret
+// would rewrite matching text all over a file. Such a secret, or a missing
+// one, fails the export closed. The message names no value.
+const MIN_SECRET_LENGTH = 8;
+function assertSecrets(secrets) {
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH) {
+      throw new Error(`a secret to redact is shorter than ${MIN_SECRET_LENGTH} characters`);
+    }
+  }
+}
+
+// The controller's exports. Each is the source records, joined as JSONL:
 // - engine-calls.jsonl and transcript.jsonl: each Run's stored evidence, in Run
-//   creation order;
+//   creation order, so each Run's transcript is one whole segment from its
+//   session frame to its closing frame;
 // - model-usage.jsonl: each Guardian session's usage log, in the order the
 //   controller started the sessions.
+// transcript.jsonl is written only when a Run stored a transcript. Every
+// record is read before any file is written, so a failed read exports nothing.
 // `secrets` are redacted as everywhere else in Hurdle's evidence; a record
 // without one is copied unchanged.
 export async function exportRunRecords({ resultsRoot, guardianDir, sessionIds, since, dir, secrets }) {
+  assertSecrets(secrets);
   const { reader, runs } = await completeRuns(resultsRoot, since);
   const engineCalls = await readAll(reader, runs.flatMap((run) => references(run.evidence?.lifecycle?.["engine-calls"])));
   const transcript = await readAll(reader, runs.flatMap((run) => references(run.evidence?.transcript)));
@@ -74,21 +96,27 @@ export async function exportRunRecords({ resultsRoot, guardianDir, sessionIds, s
     }
   }
   const files = {
-    "engine-calls.jsonl": engineCalls,
-    "model-usage.jsonl": Buffer.concat(usage),
-    "transcript.jsonl": transcript,
+    "engine-calls.jsonl": joinLines(engineCalls),
+    "model-usage.jsonl": joinLines(usage),
+    "transcript.jsonl": joinLines(transcript),
   };
-  for (const name of CONTROLLER_EXPORTS) await writeExport(dir, name, redactSecretBytes(files[name], secrets));
+  for (const name of CONTROLLER_EXPORTS) {
+    // The evaluator reads a transcript only when the file exists, and refuses an empty one.
+    if (name === "transcript.jsonl" && files[name].length === 0) continue;
+    await writeExport(dir, name, redactSecretBytes(files[name], secrets));
+  }
 }
 
 // Composer's request log rows for the run window, as build contract §3 names
 // them: no keys, provider config or prompts. The provider is the name Composer
-// shows, falling back to the gateway provider's display name.
+// shows, falling back to the gateway provider's display name. Only the rows
+// Composer's proxy logged: rows it imported from session logs would count a
+// request twice.
 const COMPOSER_USAGE_SQL = (since) => `SELECT l.request_id, l.session_id, l.created_at,
   COALESCE(p.name, (SELECT g.display_name FROM gateway_providers g WHERE g.client = l.app_type AND g.provider_id = l.provider_id), l.provider_id) AS provider,
   l.model, l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens, l.total_cost_usd, l.status_code
 FROM proxy_request_logs l LEFT JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
-WHERE l.created_at >= ${Math.floor(since / 1000)}
+WHERE l.created_at >= ${Math.floor(since / 1000)} AND COALESCE(l.data_source, 'proxy') = 'proxy'
 ORDER BY l.created_at, l.rowid`;
 
 const count = (value) => Number(value ?? 0);
@@ -112,8 +140,10 @@ export function composerUsageRow(row) {
 
 // Read-only, with the Composer image's sqlite3 client. Every row since the
 // launcher started is exported; a pod's Composer serves one run, so the rows
-// are one proxy session.
+// are one proxy session. A restarted launcher exports only the rows since its
+// own start.
 export async function exportComposerUsage({ database, since, dir, secrets, sqlite3 = "sqlite3" }) {
+  assertSecrets(secrets);
   const { stdout } = await execFileAsync(sqlite3, ["-readonly", "-json", database, COMPOSER_USAGE_SQL(since)], {
     timeout: 30_000, maxBuffer: 256 * 1024 * 1024,
   });
