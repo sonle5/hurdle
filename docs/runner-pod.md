@@ -133,8 +133,8 @@ newline still ends its own lines):
   earlier is another Job's, left on a reused run volume. A Suite run with one
   Task has one Run.
 - `model-usage.jsonl`: each Guardian session's usage log, in the order the
-  controller started the sessions. A session that made no model call has no
-  log and adds nothing.
+  controller started the sessions, after that session's marker row (below). A
+  session that made no model call has no log and adds nothing.
 
 ### More than one Run or Guardian session
 
@@ -152,11 +152,21 @@ so a reader splits them back:
   so a reader dedupes call ids within a segment only. A Run whose transcript
   did not decode stored none and adds no segment; when no Run stored one, the
   file is not written, and the evaluator scores without a transcript.
-- `model-usage.jsonl` is one block per Guardian session. Each session's
-  `run_tokens_total` starts again from 0, so the line before a drop in
-  `run_tokens_total` is the end of a session. The run's Guardian total is the
-  sum of each session's final `run_tokens_total`, not the file's last line.
+- `model-usage.jsonl` is one segment per Guardian session that has a usage
+  log. Each segment opens with one marker row, exactly
+  `{"event":"session_start","session":N}`, where `N` counts from 1 in export
+  order. The rows after it, up to the next marker, are that session's log
+  unchanged. A reader splits on the marker row and ignores it for usage. It
+  does not split on `run_tokens_total`: that total starts again from 0 in
+  every session, but a later session's totals can be higher than an earlier
+  session's final one. The run's Guardian total is the sum of each session's
+  count.
 - `engine-calls.jsonl` is one block per Run, in Run order.
+
+A pod runs exactly one agent kind, because the evaluator reads
+`transcript.jsonl` as that agent's. Every container refuses a run config whose
+`hurdle.argv` does not name exactly one `--agent`. A Suite with several runners
+otherwise runs each of them.
 
 A platform stop starts no run and exports nothing. The controller reads every
 record before it writes any file, and a failed export fails closed: it is

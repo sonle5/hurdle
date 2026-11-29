@@ -71,6 +71,11 @@ test("the run config is one file every container reads", async (t) => {
   await assert.rejects(readRunnerConfig(configPath), /runVolume/);
   await writeFile(configPath, JSON.stringify({ ...config, hurdle: { ...config.hurdle, argv: [...config.hurdle.argv, "--runtime", "/elsewhere.json"] } }));
   await assert.rejects(readRunnerConfig(configPath), /--runtime/);
+  // A pod runs one agent kind: its transcript.jsonl is read as that agent's.
+  for (const argv of [["run", "evals/loop.suite.mjs"], ["run", "evals/loop.suite.mjs", "--agent"], ["run", "evals/loop.suite.mjs", "--agent", "codex", "--agent", "claude-code"]]) {
+    await writeFile(configPath, JSON.stringify({ ...config, hurdle: { ...config.hurdle, argv } }));
+    await assert.rejects(readRunnerConfig(configPath), /one --agent/, argv.join(" "));
+  }
 });
 
 test("the controller runs Hurdle with the pod's token file, the runner Guardian and the engine bridge", async (t) => {
@@ -225,6 +230,8 @@ const claudeTranscript = (...frames) => ["{\"type\":\"system\",\"subtype\":\"ini
 const codexTranscript = (...frames) => ["{\"type\":\"thread.started\"}", ...frames, "{\"type\":\"turn.completed\"}"].map((line) => `${line}\n`).join("");
 
 const usageLine = (fields) => `${JSON.stringify({ kind: "model-usage", v: 1, host: "api.openai.com", status: 200, ...fields })}\n`;
+// The row that opens each Guardian session's segment of model-usage.jsonl.
+const sessionStart = (n) => `{"event":"session_start","session":${n}}\n`;
 
 test("the controller exports the run's engine calls, Guardian usage and transcript to <runVolume>/hurdle", async (t) => {
   const { config } = await runnerPod(t);
@@ -282,11 +289,11 @@ test("the controller exports the run's engine calls, Guardian usage and transcri
   };
   // This Job's runs in creation order; the lines unchanged.
   assert.equal(await read("engine-calls.jsonl"), calls1 + calls2);
-  // Every Guardian session's usage log, concatenated in the order the
-  // controller started the sessions.
+  // Every Guardian session's usage log, in the order the controller started
+  // the sessions, each after its session_start row.
   const usage = await read("model-usage.jsonl");
-  assert.equal(usage.split("\n").length, 4);
-  assert.ok(usage.startsWith(first1 + first2), usage);
+  assert.equal(usage.split("\n").length, 6);
+  assert.ok(usage.startsWith(`${sessionStart(1)}${first1}${first2}${sessionStart(2)}`), usage);
   const transcript = await read("transcript.jsonl");
   assert.ok(transcript.startsWith(transcript1), transcript);
   assert.doesNotMatch(usage + transcript, /earlier/);
@@ -298,7 +305,7 @@ test("the controller exports the run's engine calls, Guardian usage and transcri
       assert.equal(text.includes(secret.slice(0, 8)), false, `a secret's prefix leaked: ${text}`);
     }
   }
-  assert.deepEqual(JSON.parse(usage.split("\n")[2]), { ...JSON.parse(leaking), request_id: "<REDACTED>", note: "<REDACTED>" });
+  assert.deepEqual(JSON.parse(usage.split("\n")[4]), { ...JSON.parse(leaking), request_id: "<REDACTED>", note: "<REDACTED>" });
   assert.deepEqual(JSON.parse(transcript.split("\n")[4]), { type: "assistant", n: 2, text: "<REDACTED>" });
   assert.deepEqual(JSON.parse(await readFile(join(config.runVolume, "controller", "exit.json"), "utf8")), { pod: hostname(), exitCode: 0 });
 });
@@ -367,6 +374,43 @@ test("each Run's transcript is one whole segment of transcript.jsonl, from its s
   assert.deepEqual(frames, ["thread.started", "item.completed", "turn.completed", "thread.started", "item.completed", "turn.completed"]);
 });
 
+// Two Guardian sessions whose usage logs the test writes during the run.
+async function runWithUsageLogs(t, logs) {
+  const { config } = await runnerPod(t);
+  const guardian = fakeGuardian(logs.map((_, index) => String(index + 1).repeat(32)));
+  const environments = [];
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createRunnerGuardian: guardian.create,
+    createKubernetesExecutionEnvironment: (options) => { environments.push(options); return {}; },
+    createFrameworkCli: (overrides) => ({ async main() {
+      overrides.createKubernetesExecutionEnvironment({ settings: config.sandbox });
+      for (const log of logs) {
+        const { id } = await environments[0].guardian.prepare({});
+        await mkdir(join(config.runVolume, "guardian", id));
+        await writeFile(join(config.runVolume, "guardian", id, "model-usage.jsonl"), log);
+      }
+      return 0;
+    } }),
+  }), 0);
+  return readFile(join(config.runVolume, "hurdle", "model-usage.jsonl"), "utf8");
+}
+
+test("each Guardian session's segment of model-usage.jsonl opens with its session_start row", async (t) => {
+  // Session 2's first total is above session 1's final one, so a drop in
+  // run_tokens_total would not mark the boundary; the row does.
+  const one = usageLine({ run_tokens_total: 100, request_id: "req-1" });
+  const two = usageLine({ run_tokens_total: 400, request_id: "req-2" }) + usageLine({ run_tokens_total: 500, request_id: "req-3" });
+  assert.equal(await runWithUsageLogs(t, [one, two]), sessionStart(1) + one + sessionStart(2) + two);
+});
+
+test("a usage log without a final newline still ends before the next session's row", async (t) => {
+  const one = usageLine({ run_tokens_total: 100, request_id: "req-1" });
+  const two = usageLine({ run_tokens_total: 50, request_id: "req-2" });
+  const usage = await runWithUsageLogs(t, [one.trimEnd(), two.trimEnd()]);
+  assert.equal(usage, sessionStart(1) + one + sessionStart(2) + two);
+});
+
 test("an unreadable ServiceAccount token fails the export closed and records the error in the exit record", async (t) => {
   const { config } = await runnerPod(t);
   const results = join(config.runVolume, "controller", "results");
@@ -392,6 +436,37 @@ test("an empty ServiceAccount token fails the export closed and records the erro
   }), 0);
   assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
   assert.match((await exitRecord(config)).exportError, /ServiceAccount token is empty/);
+});
+
+test("a token unreadable at start fails the export closed even when it is readable at export", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  await rm(config.cluster.tokenFile);
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(async () => {
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" });
+      // A token the run may have held before this one is unknown, so it cannot be redacted.
+      await writeFile(config.cluster.tokenFile, "eyJlater-sa-token-0123456789abcdef\n");
+    }),
+  }), 0);
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+  assert.match((await exitRecord(config)).exportError, /ServiceAccount token could not be read \(ENOENT\)/);
+});
+
+test("a token unreadable at export fails the export closed even when it was read at start", async (t) => {
+  const { config } = await runnerPod(t);
+  const results = join(config.runVolume, "controller", "results");
+  assert.equal(await runRunnerController(config, {
+    env: {},
+    createFrameworkCli: hurdleRun(async () => {
+      await seedRun(results, { id: RUN_FIRST, createdAt: new Date().toISOString(), transcript: claudeTranscript(), engineCalls: "{\"v\":1}\n" });
+      // The current token is unknown, so the start token alone cannot stand in for it.
+      await rm(config.cluster.tokenFile);
+    }),
+  }), 0);
+  assert.equal(existsSync(join(config.runVolume, "hurdle")), false);
+  assert.match((await exitRecord(config)).exportError, /ServiceAccount token could not be read \(ENOENT\)/);
 });
 
 test("a token rotated during the run is redacted with the token read at start", async (t) => {

@@ -76,7 +76,8 @@ function assertSecrets(secrets) {
 //   creation order, so each Run's transcript is one whole segment from its
 //   session frame to its closing frame;
 // - model-usage.jsonl: each Guardian session's usage log, in the order the
-//   controller started the sessions.
+//   controller started the sessions, after a {"event":"session_start","session":N}
+//   row (N from 1, counting the sessions that have a log).
 // transcript.jsonl is written only when a Run stored a transcript. Every
 // record is read before any file is written, so a failed read exports nothing.
 // `secrets` are redacted as everywhere else in Hurdle's evidence; a record
@@ -87,9 +88,14 @@ export async function exportRunRecords({ resultsRoot, guardianDir, sessionIds, s
   const engineCalls = await readAll(reader, runs.flatMap((run) => references(run.evidence?.lifecycle?.["engine-calls"])));
   const transcript = await readAll(reader, runs.flatMap((run) => references(run.evidence?.transcript)));
   const usage = [];
+  let session = 0;
   for (const id of sessionIds) {
     try {
-      usage.push(await readFile(join(guardianDir, id, "model-usage.jsonl")));
+      const log = await readFile(join(guardianDir, id, "model-usage.jsonl"));
+      // Each session's segment opens with its own row, so a reader splits the
+      // sessions without guessing from run_tokens_total, which restarts per session.
+      session += 1;
+      usage.push(Buffer.from(`${JSON.stringify({ event: "session_start", session })}\n`), log);
     } catch (error) {
       // A session that made no model call has no usage log.
       if (error.code !== "ENOENT") throw error;

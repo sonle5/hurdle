@@ -37,6 +37,12 @@ export async function readRunnerConfig(path) {
   if (argv.some((arg) => arg === "--runtime" || String(arg).startsWith("--runtime="))) {
     throw new TypeError("runner config hurdle.argv must not name --runtime");
   }
+  // One agent kind per pod: the evaluator reads transcript.jsonl as that
+  // agent's, and a Suite with several runners runs each without --agent.
+  const agents = argv.flatMap((arg, index) => (arg === "--agent" ? [argv[index + 1]] : []));
+  if (agents.length !== 1 || typeof agents[0] !== "string" || agents[0].startsWith("-")) {
+    throw new TypeError("runner config hurdle.argv must name one --agent");
+  }
   return config;
 }
 
