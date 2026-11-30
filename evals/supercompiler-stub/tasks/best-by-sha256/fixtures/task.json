@@ -1,0 +1,5 @@
+{
+  "task": "supercompiler-stub",
+  "gpu_hour_cap": 12,
+  "final_verification_reserve_gpu_hours": 2
+}
