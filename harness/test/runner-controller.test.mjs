@@ -81,6 +81,29 @@ test("the run config is one file every container reads", async (t) => {
   }
 });
 
+test("each runner entrypoint reports a missing or unreadable run config in one line and exits 1", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hurdle-runner-entrypoints-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const missing = join(root, "missing.json");
+  const notJson = join(root, "not-json.json");
+  await writeFile(notJson, "{ not json");
+  const bin = new URL("../bin/", import.meta.url);
+  // The controller entrypoint shares readRunnerConfigOrExit but loads pg.
+  for (const name of ["runner-guardian.mjs", "runner-composer.mjs"]) {
+    for (const [args, message] of [
+      [[], /no runner config/],
+      [[missing], /cannot read the runner config .*missing\.json: ENOENT/],
+      [[notJson], /the runner config .*not-json\.json is not JSON/],
+    ]) {
+      const env = { PATH: process.env.PATH };
+      const error = await execFileAsync(process.execPath, [new URL(name, bin).pathname, ...args], { env }).then(() => null, (failure) => failure);
+      assert.equal(error?.code, 1, name);
+      assert.match(error.stderr, message, name);
+      assert.equal(error.stderr.trim().split("\n").length, 1, `${name}: ${error.stderr}`);
+    }
+  }
+});
+
 test("the controller runs Hurdle with the pod's token file, the runner Guardian and the engine bridge", async (t) => {
   const { config } = await runnerPod(t);
   const cli = fakeCli();

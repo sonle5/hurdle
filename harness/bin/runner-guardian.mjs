@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
 import { runGuardianLauncher } from "../lib/execution-environments/runner-guardian.mjs";
-import { readRunnerConfig, recordDir, stopOnControllerExit } from "../lib/runner-controller.mjs";
+import { readRunnerConfigOrExit, recordDir, stopOnControllerExit } from "../lib/runner-controller.mjs";
 
 // The runner pod's guardian container (docs/runner-pod.md): one mitmdump per
 // run policy the controller writes into guardian-link. SIGTERM stops them all.
 // The controller's exit record stops it too, so the Job completes.
-const config = await readRunnerConfig(process.argv[2] ?? process.env.HURDLE_RUNNER_CONFIG);
+const config = await readRunnerConfigOrExit(process.argv[2] ?? process.env.HURDLE_RUNNER_CONFIG);
 const stop = new AbortController();
 for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => stop.abort());
 const watching = stopOnControllerExit(config, stop);

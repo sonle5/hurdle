@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -104,7 +104,16 @@ export async function runComposerLauncher({
   const since = Date.now();
   // Redacted from the export: the provider key and the gateway token.
   const secrets = [];
-  const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
+  // Composer refuses an isolated home that is the OS home or contains it, so
+  // the sidecar gets its own throwaway OS home in the temporary directory.
+  let osHome;
+  try {
+    osHome = await mkdtemp(join(tmpdir(), "composer-os-home-"));
+  } catch (error) {
+    await writeAtomic(join(recordDir, "exited.json"), { pod, reason: `cannot create the Composer OS home: ${error.code}` }).catch(() => {});
+    throw error;
+  }
+  const sidecarEnv = { ...env, HOME: osHome, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
   // The binary is a positional parameter, never part of the script text. Its
   // own process group, so a stop reaches the sidecar and not only the wrapper.
@@ -221,6 +230,7 @@ export async function runComposerLauncher({
     if (exportUsage && secrets.length === 2) {
       await exportComposer({ home, since, exportDir: recordDir, secrets, sqlite3 });
     }
+    await rm(osHome, { recursive: true, force: true }).catch(() => {});
   }
 }
 
