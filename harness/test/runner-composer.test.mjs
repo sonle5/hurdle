@@ -127,9 +127,9 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
   assert.match(args[3], /exec xvfb-run -a "\$1" --sidecar$/);
   assert.deepEqual(args.slice(4), ["nexus-composer", "/opt/nexus-composer/nexus-composer"]);
   assert.equal(env.NEXUS_COMPOSER_HOME, dirs.home);
-  // Composer refuses an isolated home that is the OS home or under it.
+  // Composer refuses an isolated home that is the OS home or contains it.
   assert.ok(isAbsolute(env.HOME));
-  assert.ok(!(dirs.home + sep).startsWith(env.HOME + sep), env.HOME);
+  assert.ok(!(env.HOME + sep).startsWith(dirs.home + sep), env.HOME);
   assert.equal((await stat(env.HOME)).mode & 0o777, 0o700);
   assert.equal(env.NEXUS_COMPOSER_TELEMETRY_CONSENT, undefined);
 
@@ -173,6 +173,19 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
   const after = (await readFile(dirs.sidecarLog, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(after.at(-1), { type: "shutdown" });
   assert.equal(existsSync(join(dirs.recordDir, "exited.json")), false, "a requested stop is not a Composer failure");
+  assert.equal(existsSync(env.HOME), false, "the launcher removes the sidecar's OS home");
+});
+
+test("an OS home that cannot be created leaves an exit record", async (t) => {
+  const dirs = await pod(t);
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = join(dirs.recordDir, "missing");
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
+  const fake = fakes(dirs);
+  await assert.rejects(runComposerLauncher(launcherInput(dirs, fake)), { code: "ENOENT" });
+  assert.equal(fake.spawned.length, 0);
+  const exited = JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8"));
+  assert.deepEqual(exited, { pod: hostname(), reason: "cannot create the Composer OS home: ENOENT" });
 });
 
 test("a sidecar that dies after ready leaves an exit record and withdraws the handoff", async (t) => {
@@ -189,6 +202,7 @@ test("a sidecar that dies after ready leaves an exit record and withdraws the ha
   const exited = JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8"));
   assert.match(exited.reason, /the Composer sidecar exited/);
   assert.equal(exited.pod, hostname());
+  assert.equal(existsSync(fake.spawned[0].env.HOME), false, "the launcher removes the sidecar's OS home");
 });
 
 test("the launcher keeps reading frames after ready and stops when Composer loses routing ownership", async (t) => {

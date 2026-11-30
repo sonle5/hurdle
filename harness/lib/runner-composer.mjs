@@ -104,9 +104,15 @@ export async function runComposerLauncher({
   const since = Date.now();
   // Redacted from the export: the provider key and the gateway token.
   const secrets = [];
-  // Composer refuses an isolated home that is the OS home or under it, so the
-  // sidecar gets its own throwaway OS home in the temporary directory.
-  const osHome = await mkdtemp(join(tmpdir(), "composer-os-home-"));
+  // Composer refuses an isolated home that is the OS home or contains it, so
+  // the sidecar gets its own throwaway OS home in the temporary directory.
+  let osHome;
+  try {
+    osHome = await mkdtemp(join(tmpdir(), "composer-os-home-"));
+  } catch (error) {
+    await writeAtomic(join(recordDir, "exited.json"), { pod, reason: `cannot create the Composer OS home: ${error.code}` }).catch(() => {});
+    throw error;
+  }
   const sidecarEnv = { ...env, HOME: osHome, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
   // The binary is a positional parameter, never part of the script text. Its
