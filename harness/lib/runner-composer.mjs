@@ -12,7 +12,7 @@ import { clearExports, COMPOSER_EXPORT, exportComposerUsage } from "./runner-exp
 const execFileAsync = promisify(execFile);
 
 // The runner pod's Composer container (docs/runner-pod.md). Composer's sidecar
-// holds the provider key in its keyring and serves a loopback model proxy; the
+// holds the provider keys in its keyring and serves a loopback model proxy; the
 // launcher configures it as a Codex gateway and hands the proxy's address and
 // gateway token to the Guardian container through `composer-handoff`.
 
@@ -76,6 +76,23 @@ function validProxy(proxy) {
   return LOOPBACK.has(proxy?.address) && Number.isSafeInteger(proxy?.port) && proxy.port >= 1 && proxy.port <= 65535;
 }
 
+// Each provider's display name is the `provider` of its usage rows, so the
+// names must tell the providers apart.
+function checkProviders(providers) {
+  if (!Array.isArray(providers) || providers.length === 0) throw new Error("the run config names no Composer provider");
+  const names = new Set();
+  for (const provider of providers) {
+    const { displayName, endpoint, keyFile, models } = provider ?? {};
+    if (typeof displayName !== "string" || !displayName.trim() || names.has(displayName)) {
+      throw new Error("each Composer provider needs its own displayName");
+    }
+    names.add(displayName);
+    if (typeof endpoint !== "string" || typeof keyFile !== "string" || !keyFile.startsWith("/") || !Array.isArray(models) || models.length === 0) {
+      throw new Error(`the Composer provider ${displayName} needs an endpoint, an absolute keyFile and models`);
+    }
+  }
+}
+
 const lostRouting = (ownership) => new Error(`Composer does not hold routing ownership (${ownership ?? "unknown"})`);
 
 // Runs for the container's life: resolves once `signal` aborts and the sidecar
@@ -88,7 +105,7 @@ const lostRouting = (ownership) => new Error(`Composer does not hold routing own
 // controller's `hurdle/`, so each side of the evaluator's spend check has one
 // writer.
 export async function runComposerLauncher({
-  binary, home, keyFile, endpoint, models, handoffDir, recordDir, exportUsage = false,
+  binary, home, providers, handoffDir, recordDir, exportUsage = false,
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
   sqlite3 = "sqlite3", startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
 }) {
@@ -102,8 +119,9 @@ export async function runComposerLauncher({
     exportUsage ? clearExports(recordDir, [COMPOSER_EXPORT]) : null,
   ]);
   const since = Date.now();
-  // Redacted from the export: the provider key and the gateway token.
+  // Redacted from the export: every provider key and the gateway token.
   const secrets = [];
+  let token;
   const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
   // The binary is a positional parameter, never part of the script text. Its
@@ -155,28 +173,42 @@ export async function runComposerLauncher({
       if (response.status !== 200) throw new Error(`Composer ${command} failed: ${response.status}`);
       return (await response.json()).ok;
     };
-    const before = await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
-    const apiKey = (await readFile(keyFile, "utf8")).trim();
-    // The export redacts the key by its 8-character prefix too, so a shorter
-    // key would rewrite matching text all over it.
-    if (apiKey.length < 8) throw new Error("the provider key is shorter than 8 characters");
-    secrets.push(apiKey);
-    const created = await invoke("create_codex_gateway_provider", {
-      input: { displayName: "Hurdle runner", endpoint, apiKey, models },
-    });
-    // One Nexus stays the active provider after a create, so the new provider
-    // is the one id the create added.
-    const known = new Set(before?.availableGatewayProviderIds ?? []);
-    const added = (created?.availableGatewayProviderIds ?? []).filter((id) => typeof id === "string" && !known.has(id));
-    if (added.length !== 1) throw new Error("Composer created no gateway provider");
-    const [providerId] = added;
+    let status = await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
+    // Every key is checked before Composer gets any. The export redacts a key
+    // by its 8-character prefix too, so a shorter key would rewrite matching
+    // text all over it.
+    checkProviders(providers);
+    const keys = [];
+    for (const { displayName, keyFile } of providers) {
+      const apiKey = (await readFile(keyFile, "utf8")).trim();
+      if (apiKey.length < 8) throw new Error(`the provider key of ${displayName} is shorter than 8 characters`);
+      keys.push(apiKey);
+      secrets.push(apiKey);
+    }
+    // Composer's gateway routes each request by its model across every
+    // enabled provider; the selected one only sets the default. One Nexus
+    // stays the active provider after a create, so each new provider is the
+    // one id its create added.
+    const providerIds = [];
+    for (const [index, { displayName, endpoint, models }] of providers.entries()) {
+      const created = await invoke("create_codex_gateway_provider", {
+        input: { displayName, endpoint, apiKey: keys[index], models },
+      });
+      const known = new Set(status?.availableGatewayProviderIds ?? []);
+      const added = (created?.availableGatewayProviderIds ?? []).filter((id) => typeof id === "string" && !known.has(id));
+      if (added.length !== 1) throw new Error(`Composer created no gateway provider for ${displayName}`);
+      providerIds.push(added[0]);
+      status = created;
+    }
+    const [providerId] = providerIds;
     const selected = await invoke("select_codex_gateway_provider", { providerId });
     if (selected?.activeProviderId !== providerId) throw new Error("Composer did not select the Hurdle gateway provider");
     const proxy = await invoke("start_proxy_server");
     if (!validProxy(proxy)) throw new Error("Composer's proxy address is invalid");
 
-    const token = await step(readToken(home));
-    if (typeof token !== "string" || !GATEWAY_TOKEN.test(token)) throw new Error("Composer has no gateway token");
+    const read = await step(readToken(home));
+    if (typeof read !== "string" || !GATEWAY_TOKEN.test(read)) throw new Error("Composer has no gateway token");
+    token = read;
     secrets.push(token);
     clearTimeout(deadline);
     await writeAtomic(handoffPath, { token, proxy: { address: proxy.address, port: proxy.port } });
@@ -218,7 +250,7 @@ export async function runComposerLauncher({
     // After the shutdown, so every request Composer logged is in its database.
     // A run reaches models only once the gateway token is known; without it
     // there is no usage to export.
-    if (exportUsage && secrets.length === 2) {
+    if (exportUsage && token) {
       await exportComposer({ home, since, exportDir: recordDir, secrets, sqlite3 });
     }
   }

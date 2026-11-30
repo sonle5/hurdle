@@ -45,7 +45,7 @@ async function runnerPod(t, overrides = {}) {
       budgetHours: 2,
     },
     guardian: { mitmdump: "/opt/guardian/bin/mitmdump", workRoot: join(root, "guardian-tmp"), tokenCeiling: 1_000_000 },
-    composer: { binary: "/opt/nexus-composer/nexus-composer", home: join(root, "composer-home"), keyFile: "/secrets/provider/key", endpoint: "https://models.example.com/v1", models: [{ exposedModel: "gpt-5", upstreamModel: "gpt-5" }] },
+    composer: { binary: "/opt/nexus-composer/nexus-composer", home: join(root, "composer-home"), providers: [{ displayName: "Hurdle runner", endpoint: "https://models.example.com/v1", keyFile: "/secrets/provider/key", models: [{ exposedModel: "gpt-5", upstreamModel: "gpt-5" }] }] },
     ...overrides,
   };
   await mkdir(join(root, "kube"));

@@ -9,7 +9,7 @@ record to one run volume.
 | --- | --- | --- | --- |
 | controller | `harness/bin/runner-controller.mjs` | projected ServiceAccount token, kubeconfig, `guardian-link` (rw) | `<runVolume>/controller`, `<runVolume>/hurdle` (three exports; its only writer) |
 | guardian | `harness/bin/runner-guardian.mjs` | `composer-handoff` (ro), `guardian-link` (ro), mitmdump | `<runVolume>/guardian/<run>` |
-| composer | `harness/bin/runner-composer.mjs` | provider key Secret, `composer-handoff` (rw) | `<runVolume>/composer` (including `composer-usage.jsonl`) |
+| composer | `harness/bin/runner-composer.mjs` | one provider key Secret per provider, `composer-handoff` (rw) | `<runVolume>/composer` (including `composer-usage.jsonl`) |
 
 The pod sets `automountServiceAccountToken: false` and does not set
 `shareProcessNamespace`. The controller's token is a projected volume; the pod
@@ -33,8 +33,8 @@ constraints:
   the in-cluster API server and the cluster CA. Its contexts are
   `<cluster>/<namespace>`; the current one is the default namespace
   (`supercompiler`), which the engine bridge's `kubectl exec` uses.
-- The Composer launcher reads the provider key from its Secret file and gives
-  it to Composer, which keeps it in its keyring. It writes Composer's gateway
+- The Composer launcher reads each provider's key from its Secret file and
+  gives it to Composer, which keeps it in its keyring. It writes Composer's gateway
   token and loopback proxy address to `composer-handoff/handoff.json` (0600).
 - Only the guardian container reads the handoff. For each run it sets
   `TAE_EGRESS_SUBSTITUTIONS` so the Agent's stand-in becomes the gateway
@@ -64,13 +64,16 @@ controller's child.
    line, and wait for `ready`. An `error` frame before `ready`, a `ready` with
    an `initStatus` error, or an `ownership` other than `owner` or `isolated`
    fails the start at once.
-3. `set_one_nexus_without_chatgpt_sign_in {enabled:true}`, then
-   `create_codex_gateway_provider`, `select_codex_gateway_provider` and
-   `start_proxy_server`. One Nexus stays the active provider after a create,
-   so the launcher selects the one provider id the create added. It stops if
-   the create adds no single new id, if the select leaves another provider
-   active, or if the proxy is not on loopback (`127.0.0.1` or `::1`) with a
-   valid port.
+3. `set_one_nexus_without_chatgpt_sign_in {enabled:true}`, then one
+   `create_codex_gateway_provider` per entry of `composer.providers`, in
+   order, then `select_codex_gateway_provider` and `start_proxy_server`.
+   Every key is read and checked before the first create. Composer's gateway
+   routes each request by its model across every enabled provider, so the
+   selected provider only sets the default: the launcher selects the first
+   entry's provider. One Nexus stays the active provider after a create, so
+   each provider's id is the one id its create added. It stops if a create
+   adds no single new id, if the select leaves another provider active, or if
+   the proxy is not on loopback (`127.0.0.1` or `::1`) with a valid port.
 4. Read the gateway token with `sqlite3 -readonly` from Composer's database.
 5. Write the handoff, then `<runVolume>/composer/ready.json` with the pod name,
    Composer's `version`, `schemaVersion` and `bridgeProtocol` (no secret).
@@ -215,7 +218,7 @@ run's records as this run's.
 
 No export holds a secret. The controller redacts its ServiceAccount token and
 every Guardian session's control token; the composer container redacts the
-provider key and the gateway token. Redaction is Hurdle's evidence redaction
+provider keys and the gateway token. Redaction is Hurdle's evidence redaction
 (`<REDACTED>`, also for an 8-character prefix and the JSON-escaped form), so a
 line without a secret is copied unchanged. The transcript and engine calls are
 already redacted when Hurdle stores them.
@@ -227,7 +230,7 @@ it is never treated as an empty secret. Because redaction also matches an
 8-character prefix, a secret shorter than 8 characters would rewrite text all
 over a file: such a secret fails the export closed too, and the Composer
 launcher refuses a provider key shorter than 8 characters before Composer gets
-it, as a failed start.
+any key, as a failed start.
 
 ## Run config
 
@@ -262,12 +265,25 @@ All three entrypoints take the same JSON file, as their first argument or
   "composer": {
     "binary": "/opt/nexus-composer/nexus-composer",
     "home": "/home/composer",
-    "keyFile": "/secrets/provider/key",
-    "endpoint": "https://<provider>/v1",
-    "models": [{ "exposedModel": "gpt-5", "upstreamModel": "gpt-5" }]
+    "providers": [
+      {
+        "displayName": "OneNexus",
+        "endpoint": "https://<provider>/v1",
+        "keyFile": "/secrets/provider/key",
+        "models": [{ "exposedModel": "gpt-5", "upstreamModel": "gpt-5" }]
+      }
+    ]
   }
 }
 ```
+
+`composer.providers` lists one or more OpenAI-compatible providers, each with
+its own key file (a Secret mount). Each `displayName` must be unique: it is the
+`provider` of that provider's usage rows. Exposed model names should not
+collide across providers; Composer prefixes a colliding name with the later
+provider's route namespace. A launcher with no provider, a repeated display
+name, or a provider without an endpoint, an absolute `keyFile` and models
+fails the start.
 
 The controller generates the Runtime Profile (`<runVolume>/controller/runtime.json`)
 with a local Result Store at `<runVolume>/controller/results`. Its sandbox
