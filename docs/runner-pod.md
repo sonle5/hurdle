@@ -58,8 +58,10 @@ controller's child.
 ## Composer launcher
 
 1. `dbus-run-session -- bash -c '<keyring unlock>; exec xvfb-run -a <binary> --sidecar'`,
-   with `HOME` and `NEXUS_COMPOSER_HOME` set to the Composer home and telemetry
-   consent unset. The keyring password is random and never stored.
+   with `NEXUS_COMPOSER_HOME` set to the Composer home, `HOME` set to a fresh
+   0700 directory under the temporary directory (Composer refuses an isolated
+   home that is the OS home or under it; the launcher removes it on exit), and
+   telemetry consent unset. The keyring password is random and never stored.
 2. Expect the `starting` frame, send `{"type":"auth","secret"}` as the first
    line, and wait for `ready`. An `error` frame before `ready`, a `ready` with
    an `initStatus` error, or an `ownership` other than `owner` or `isolated`

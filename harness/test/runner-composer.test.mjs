@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import test from "node:test";
 
 import { gatewayTokenDatabase, readGatewayToken, runComposerLauncher } from "../lib/runner-composer.mjs";
@@ -127,7 +127,10 @@ test("the Composer launcher starts the sidecar, configures the gateway and hands
   assert.match(args[3], /exec xvfb-run -a "\$1" --sidecar$/);
   assert.deepEqual(args.slice(4), ["nexus-composer", "/opt/nexus-composer/nexus-composer"]);
   assert.equal(env.NEXUS_COMPOSER_HOME, dirs.home);
-  assert.equal(env.HOME, dirs.home);
+  // Composer refuses an isolated home that is the OS home or under it.
+  assert.ok(isAbsolute(env.HOME));
+  assert.ok(!(dirs.home + sep).startsWith(env.HOME + sep), env.HOME);
+  assert.equal((await stat(env.HOME)).mode & 0o777, 0o700);
   assert.equal(env.NEXUS_COMPOSER_TELEMETRY_CONSENT, undefined);
 
   // 4: the first stdin line is the auth frame, and its secret is the bridge's bearer.
