@@ -7,7 +7,8 @@ import { readRunnerConfig, recordDir, stopOnControllerExit } from "../lib/runner
 
 // The runner pod's Composer container (docs/runner-pod.md). SIGTERM shuts the
 // sidecar down through its own shutdown frame.
-// The controller's exit record stops it too, so the Job completes.
+// The controller's exit record stops it too, so the Job completes; the
+// launcher then exports Composer's usage rows to <runVolume>/composer.
 const config = await readRunnerConfig(process.argv[2] ?? process.env.HURDLE_RUNNER_CONFIG);
 const stop = new AbortController();
 for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => stop.abort());
@@ -19,6 +20,7 @@ try {
     ...config.composer,
     handoffDir: config.handoffDir,
     recordDir: records,
+    exportUsage: true,
     signal: stop.signal,
   });
 } finally {

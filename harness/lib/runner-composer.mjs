@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
+import { redactSecretText } from "./evidence-redaction.mjs";
+import { clearExports, COMPOSER_EXPORT, exportComposerUsage } from "./runner-export.mjs";
+
 const execFileAsync = promisify(execFile);
 
 // The runner pod's Composer container (docs/runner-pod.md). Composer's sidecar
@@ -79,19 +82,28 @@ const lostRouting = (ownership) => new Error(`Composer does not hold routing own
 // has shut down, and rejects when any start step fails or the sidecar exits.
 // Every failure withdraws the handoff and writes `exited.json` (no secret), so
 // the Guardian stops routing to Composer and the controller stops the run as
-// a platform stop.
+// a platform stop. With `exportUsage`, once the sidecar has shut down after a
+// start, Composer's usage rows since the start are exported to
+// `recordDir/composer-usage.jsonl`: Composer's own directory, never the
+// controller's `hurdle/`, so each side of the evaluator's spend check has one
+// writer.
 export async function runComposerLauncher({
-  binary, home, keyFile, endpoint, models, handoffDir, recordDir,
+  binary, home, keyFile, endpoint, models, handoffDir, recordDir, exportUsage = false,
   env = process.env, signal, spawnProcess = spawn, fetch = globalThis.fetch, readGatewayToken: readToken = readGatewayToken,
-  startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
+  sqlite3 = "sqlite3", startTimeoutMs = 5 * 60_000, shutdownGraceMs = 10_000, pod = hostname(),
 }) {
   // A restarted container shares the pod name, so its earlier records and
-  // handoff would pass the pod check: this start clears them first.
+  // handoff would pass the pod check: this start clears them first. The
+  // usage export carries no pod name, so it is cleared too.
   await Promise.all([
     rm(join(recordDir, "ready.json"), { force: true }),
     rm(join(recordDir, "exited.json"), { force: true }),
     rm(join(handoffDir, "handoff.json"), { force: true }),
+    exportUsage ? clearExports(recordDir, [COMPOSER_EXPORT]) : null,
   ]);
+  const since = Date.now();
+  // Redacted from the export: the provider key and the gateway token.
+  const secrets = [];
   const sidecarEnv = { ...env, HOME: home, NEXUS_COMPOSER_HOME: home };
   delete sidecarEnv.NEXUS_COMPOSER_TELEMETRY_CONSENT;
   // The binary is a positional parameter, never part of the script text. Its
@@ -145,6 +157,10 @@ export async function runComposerLauncher({
     };
     const before = await invoke("set_one_nexus_without_chatgpt_sign_in", { enabled: true });
     const apiKey = (await readFile(keyFile, "utf8")).trim();
+    // The export redacts the key by its 8-character prefix too, so a shorter
+    // key would rewrite matching text all over it.
+    if (apiKey.length < 8) throw new Error("the provider key is shorter than 8 characters");
+    secrets.push(apiKey);
     const created = await invoke("create_codex_gateway_provider", {
       input: { displayName: "Hurdle runner", endpoint, apiKey, models },
     });
@@ -161,6 +177,7 @@ export async function runComposerLauncher({
 
     const token = await step(readToken(home));
     if (typeof token !== "string" || !GATEWAY_TOKEN.test(token)) throw new Error("Composer has no gateway token");
+    secrets.push(token);
     clearTimeout(deadline);
     await writeAtomic(handoffPath, { token, proxy: { address: proxy.address, port: proxy.port } });
     // The pod name scopes every record to this pod, so a record left on a
@@ -198,5 +215,22 @@ export async function runComposerLauncher({
       clearTimeout(term);
       clearTimeout(kill);
     }
+    // After the shutdown, so every request Composer logged is in its database.
+    // A run reaches models only once the gateway token is known; without it
+    // there is no usage to export.
+    if (exportUsage && secrets.length === 2) {
+      await exportComposer({ home, since, exportDir: recordDir, secrets, sqlite3 });
+    }
+  }
+}
+
+async function exportComposer({ home, since, exportDir, secrets, sqlite3 }) {
+  try {
+    const database = await gatewayTokenDatabase(home);
+    if (!database) throw new Error("Composer's database was not found");
+    await exportComposerUsage({ database, since, dir: exportDir, secrets, sqlite3 });
+  } catch (error) {
+    // The evaluator refuses a run without the export; the message holds no row.
+    process.stderr.write(`hurdle-runner [runner.export-failed] Composer usage: ${redactSecretText(error.message, secrets)}\n`);
   }
 }
