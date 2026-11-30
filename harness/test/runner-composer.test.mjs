@@ -60,6 +60,7 @@ async function pod(t) {
 function fakes(dirs) {
   const spawned = [];
   const invoked = [];
+  const providerIds = ["one-nexus"];
   return {
     spawned,
     invoked,
@@ -73,10 +74,11 @@ function fakes(dirs) {
       invoked.push({ url, command, authorization: init.headers.authorization, body: JSON.parse(init.body) });
       // Composer's CodexRoutingStatus at aff8e050: One Nexus is the active
       // provider once enabled, and stays active after a create.
+      if (command === "create_codex_gateway_provider") providerIds.push(`hurdle-${providerIds.length}`);
       const ok = {
         set_one_nexus_without_chatgpt_sign_in: { oneNexusWithoutChatgptSignIn: true, activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus"] },
-        create_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] },
-        select_codex_gateway_provider: { activeProviderId: "hurdle-1", availableGatewayProviderIds: ["one-nexus", "hurdle-1"] },
+        create_codex_gateway_provider: { activeProviderId: "one-nexus", availableGatewayProviderIds: [...providerIds] },
+        select_codex_gateway_provider: { activeProviderId: "hurdle-1", availableGatewayProviderIds: [...providerIds] },
         start_proxy_server: { address: "127.0.0.1", port: 15721, startedAt: "2026-11-29T00:00:00Z" },
       }[command];
       return new Response(JSON.stringify(ok ? { ok } : { error: "unknown" }), { status: ok ? 200 : 404 });
@@ -91,9 +93,12 @@ function fakes(dirs) {
 const launcherInput = (dirs, fake, signal, fakeEnv = {}) => ({
   binary: "/opt/nexus-composer/nexus-composer",
   home: dirs.home,
-  keyFile: dirs.keyFile,
-  endpoint: "https://models.example.com/v1",
-  models: [{ exposedModel: "gpt-5", upstreamModel: "upstream-gpt-5" }],
+  providers: [{
+    displayName: "Hurdle runner",
+    endpoint: "https://models.example.com/v1",
+    keyFile: dirs.keyFile,
+    models: [{ exposedModel: "gpt-5", upstreamModel: "upstream-gpt-5" }],
+  }],
   handoffDir: dirs.handoffDir,
   recordDir: dirs.recordDir,
   env: { PATH: process.env.PATH, FAKE_SIDECAR_LOG: dirs.sidecarLog, NEXUS_COMPOSER_TELEMETRY_CONSENT: "granted", ...fakeEnv },
@@ -187,6 +192,54 @@ test("an OS home that cannot be created leaves an exit record", async (t) => {
   const exited = JSON.parse(await readFile(join(dirs.recordDir, "exited.json"), "utf8"));
   assert.deepEqual(exited, { pod: hostname(), reason: "cannot create the Composer OS home: ENOENT" });
 });
+
+test("every provider is created, the first is selected, and every key is redacted from the export", async (t) => {
+  const dirs = await pod(t);
+  const fake = fakes(dirs);
+  const claudeKey = join(dirs.root, "claude-key");
+  await writeFile(claudeKey, "cpk-claude-proxy-key\n");
+  const providers = [
+    launcherInput(dirs, fake).providers[0],
+    { displayName: "Claude proxy", endpoint: "http://cliproxyapi.hurdle-runner.svc:8317/v1", keyFile: claudeKey, models: [{ exposedModel: "claude-opus-5-5", upstreamModel: "onenexus13/claude-opus-5-5" }] },
+  ];
+  const sqlite3 = await usageClient(dirs, usageRows({ session_id: "cpk-claude-proxy-key", provider: "Claude proxy" }));
+  const stop = new AbortController();
+  const launcher = runComposerLauncher({ ...launcherInput(dirs, fake, stop.signal), providers, exportUsage: true, sqlite3 });
+  t.after(() => { stop.abort(); return launcher.catch(() => {}); });
+  await waitFor(join(dirs.recordDir, "ready.json"));
+
+  assert.deepEqual(fake.invoked.map(({ command }) => command), [
+    "set_one_nexus_without_chatgpt_sign_in",
+    "create_codex_gateway_provider",
+    "create_codex_gateway_provider",
+    "select_codex_gateway_provider",
+    "start_proxy_server",
+  ]);
+  const input = ({ displayName, endpoint, models }, apiKey) => ({ input: { displayName, endpoint, apiKey, models } });
+  assert.deepEqual(fake.invoked[1].body, input(providers[0], "sk-provider-key"));
+  assert.deepEqual(fake.invoked[2].body, input(providers[1], "cpk-claude-proxy-key"));
+  assert.deepEqual(fake.invoked[3].body, { providerId: "hurdle-1" }, "the first provider is the default");
+
+  stop.abort();
+  await launcher;
+  const text = await readFile(join(dirs.recordDir, "composer-usage.jsonl"), "utf8");
+  assert.doesNotMatch(text, /cpk-claude|sk-provider|ccs-/);
+  assert.equal(JSON.parse(text.split("\n")[0]).provider, "Claude proxy");
+});
+
+for (const [name, providers, message] of [
+  ["no provider", [], /names no Composer provider/],
+  ["two providers with one display name", [1, 2].map(() => ({ displayName: "A", endpoint: "https://a/v1", keyFile: "/secrets/a/key", models: [{ exposedModel: "m", upstreamModel: "m" }] })), /its own displayName/],
+  ["a provider without models", [{ displayName: "A", endpoint: "https://a/v1", keyFile: "/secrets/a/key", models: [] }], /needs an endpoint, an absolute keyFile and models/],
+]) {
+  test(`a run config with ${name} stops the launcher before Composer gets a key`, async (t) => {
+    const dirs = await pod(t);
+    const fake = fakes(dirs);
+    await assert.rejects(runComposerLauncher({ ...launcherInput(dirs, fake), providers }), message);
+    assert.equal(fake.invoked.some(({ command }) => command === "create_codex_gateway_provider"), false);
+    assert.ok(existsSync(join(dirs.recordDir, "exited.json")));
+  });
+}
 
 test("a sidecar that dies after ready leaves an exit record and withdraws the handoff", async (t) => {
   const dirs = await pod(t);
@@ -325,7 +378,7 @@ test("a provider key shorter than 8 characters stops the launcher before Compose
   const launcher = runComposerLauncher(launcherInput(dirs, fake, stop.signal));
   t.after(() => { stop.abort(); return launcher.catch(() => {}); });
   await assert.rejects(Promise.race([launcher, waitFor(join(dirs.recordDir, "ready.json"))]), (error) => {
-    assert.match(error.message, /provider key is shorter than 8 characters/);
+    assert.match(error.message, /provider key of Hurdle runner is shorter than 8 characters/);
     assert.doesNotMatch(error.message, /sk-1/);
     return true;
   });
