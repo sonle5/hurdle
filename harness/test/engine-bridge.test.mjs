@@ -8,8 +8,11 @@ import { Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { rootCertificates } from "node:tls";
 
+import { spawn } from "node:child_process";
+
 import {
   createEngineBridge,
+  createEngineHold,
   createTarEndScanner,
   resolveEngineArgv,
   normalizeEngineBridgeConfig,
@@ -288,9 +291,11 @@ test("stdin is bounded, one call runs per verb, and status is rate limited", asy
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal((await busy.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) })).refused, "in-flight");
   // Another verb is not held back by a submit in flight.
-  assert.equal((await busy.call({ argv: ["engine", "status", "--root", ROOT, "--root", ROOT], stdin: Buffer.alloc(0) })).refused, "pinned-flag");
+  const other = busy.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) });
+  await new Promise((resolve) => setTimeout(resolve, 100));
   await busy.close();
   await first;
+  assert.equal((await other).refused, null);
 
   let clock = 0;
   const limited = bridge("loop", { statusMinIntervalMs: 5000 }, { now: () => new Date(clock) });
@@ -470,8 +475,68 @@ test("closing the bridge sends SIGTERM to the call in flight", async () => {
   await engine.close();
   assert.deepEqual(await call, { exitCode: 143, refused: null });
   assert.equal(entries(engine)[0].exit_code, 143);
-  // A closed bridge runs nothing more.
-  assert.equal((await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) })).exitCode, null);
+  // A closed bridge runs nothing more, and says why.
+  assert.deepEqual(await engine.call({ argv: ["engine", "status"], stdin: Buffer.alloc(0) }), { exitCode: null, refused: "closed" });
+  assert.equal(entries(engine)[1].refused, "closed");
+});
+
+// Starts a `hang` call; resolves with {call} once its process is running.
+function startHanging(engine, argv, options = {}) {
+  let call;
+  return new Promise((started) => {
+    call = engine.call({ argv, stdin: Buffer.alloc(0) }, { ...options, onStdout: started });
+  }).then(() => ({ call }));
+}
+
+test("a submit the bridge stops holds the engine: no later submit runs, in this bridge or another", async () => {
+  // Killing the local `kubectl exec` does not reach the remote command, so
+  // the bridge cannot know the earlier job let go of the engine.
+  const hold = createEngineHold();
+  let spawned = 0;
+  const counting = (...args) => { spawned += 1; return spawn(...args); };
+  const engine = bridge("loop", { env: { FAKE_ENGINE_MODE: "hang" } }, { spawnProcess: counting, engineHold: hold });
+  const controller = new AbortController();
+  const { call } = await startHanging(engine, ["engine", "submit"], { signal: controller.signal });
+  controller.abort();
+  assert.deepEqual(await call, { exitCode: 143, refused: null });
+  assert.equal(spawned, 1);
+  assert.deepEqual(await engine.call({ argv: ["engine", "submit"], stdin: Buffer.alloc(0) }),
+    { exitCode: null, refused: "remote-unconfirmed" });
+  assert.equal(entries(engine)[1].refused, "remote-unconfirmed");
+  assert.equal(spawned, 1);
+
+  // The next execution's bridge shares the hold; reads still run.
+  const next = bridge("loop", {}, { spawnProcess: counting, engineHold: hold });
+  assert.equal((await collect(next, ["engine", "submit"])).refused, "remote-unconfirmed");
+  assert.deepEqual(await collect(next, ["engine", "status"]).then(({ exitCode, refused }) => [exitCode, refused]), [0, null]);
+  assert.equal(spawned, 2);
+  assert.equal(hold.verb, "submit");
+});
+
+test("a lock still running when the bridge closes holds the engine; a call that ends on its own does not", async () => {
+  const hold = createEngineHold();
+  const engine = bridge("setup", { env: { FAKE_ENGINE_MODE: "hang" } }, { engineHold: hold });
+  const { call } = await startHanging(engine, ["lock", "--reproduce"]);
+  await engine.close();
+  assert.equal((await call).exitCode, 143);
+  const next = bridge("setup", {}, { engineHold: hold });
+  assert.equal((await collect(next, ["lock"])).refused, "remote-unconfirmed");
+
+  const clean = createEngineHold();
+  const finished = bridge("setup", {}, { engineHold: clean });
+  assert.equal((await collect(finished, ["lock"])).refused, null);
+  await finished.close();
+  assert.equal((await collect(finished, ["lock"])).refused, "closed");
+  assert.equal(clean.verb, null);
+});
+
+test("a call that cannot be started gives its hours back", async () => {
+  const thrown = bridge("setup", { budgetHours: 3 }, { spawnProcess: () => { throw new Error("spawn EAGAIN"); } });
+  assert.equal((await collect(thrown, ["lock", "--reproduce", "--hours", "2"])).refused, "spawn-failed");
+  assert.equal(thrown.remainingHours, 3);
+  const missing = createEngineBridge({ profile: "setup", command: ["/nonexistent/nexus-compiler"], pins: SETUP_PINS, budgetHours: 3 });
+  assert.equal((await collect(missing, ["lock", "--reproduce", "--hours", "2"])).refused, "spawn-failed");
+  assert.equal(missing.remainingHours, 3);
 });
 
 const CA = new X509Certificate(rootCertificates[0]).toString();

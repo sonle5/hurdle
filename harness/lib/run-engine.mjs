@@ -809,6 +809,8 @@ async function runOne({
     if (signal?.aborted) throw new ExpectedExecutionError(new Error("Evaluation cancelled before execution."));
     const envelope = createExecutionEnvelope({
       executionId: id,
+      // A cell's retries share the first attempt's run ID.
+      cellId: storedInvocation.rootRunId,
       settings: prepared.snapshot.environment.settings,
       launchPlan,
       fixtures: prepared.pinnedFixtures,

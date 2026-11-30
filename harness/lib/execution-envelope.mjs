@@ -5,6 +5,7 @@ const credentialLeases = new WeakMap();
 
 export function createExecutionEnvelope({
   executionId,
+  cellId = executionId,
   settings,
   launchPlan,
   fixtures,
@@ -17,6 +18,9 @@ export function createExecutionEnvelope({
 }) {
   if (typeof executionId !== "string" || !executionId) {
     throw new TypeError("Execution envelope requires an execution ID");
+  }
+  if (typeof cellId !== "string" || !cellId) {
+    throw new TypeError("Execution envelope cell ID must be a non-empty string");
   }
   if (typeof workspaceArtifactMetadata !== "boolean") {
     throw new TypeError("Execution envelope workspace metadata selection must be boolean");
@@ -32,6 +36,7 @@ export function createExecutionEnvelope({
   const frozen = deepFreeze({
     schemaVersion: 1,
     executionId,
+    cellId,
     settings: structuredClone(settings),
     launchPlan: structuredClone(launchPlan),
     fixtures: structuredClone(fixtures),

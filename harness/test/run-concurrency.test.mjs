@@ -161,6 +161,8 @@ test("parallel retries retain their cell links and occupy slots through Judge se
   const { runPlan, adapter, store, local } = await fixture(t, { judge: true });
   const attempts = new Map();
   const counts = new Map();
+  const ordinals = new Map();
+  const cellIds = new Map();
   const started = [];
   const judgeGates = [];
   let executions = 0;
@@ -173,10 +175,13 @@ test("parallel retries retain their cell links and occupy slots through Judge se
         const count = (counts.get(event.cell.ordinal) ?? 0) + 1;
         counts.set(event.cell.ordinal, count);
         attempts.set(event.executionId, count);
+        ordinals.set(event.executionId, event.cell.ordinal);
       }
     } },
     executionEnvironment: { ...local, async execute(envelope) {
       executions += 1;
+      const ordinal = ordinals.get(envelope.executionId);
+      cellIds.set(ordinal, [...(cellIds.get(ordinal) ?? []), envelope.cellId]);
       const observed = await local.execute(envelope);
       if (attempts.get(envelope.executionId) === 1) return {
         ...observed, process: { ...observed.process, exitCode: 7 },
@@ -203,6 +208,14 @@ test("parallel retries retain their cell links and occupy slots through Judge se
   assert.equal(result.summary.retriesPerformed, 3);
   assert.equal(result.summary.terminalVerdicts.pass, 3);
   assert.deepEqual(result.runs.map(run => run.invocation.ordinal), [1, 1, 2, 2, 3, 3]);
+  // A cell's attempts share one cell ID, which the Execution Environment
+  // keys per-cell resources (the engine budget) on; each cell has its own.
+  for (const ids of cellIds.values()) {
+    assert.equal(ids.length, 2);
+    assert.equal(typeof ids[0], "string");
+    assert.equal(ids[1], ids[0]);
+  }
+  assert.equal(new Set([...cellIds.values()].map(([id]) => id)).size, 3);
   for (let index = 0; index < result.runs.length; index += 2) {
     const [first, second] = result.runs.slice(index, index + 2);
     assert.equal(first.invocation.rootRunId, first.id);
