@@ -25,7 +25,19 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // One file every container reads; each writes its records to its own
 // subdirectory of runVolume.
 export async function readRunnerConfig(path) {
-  const config = JSON.parse(await readFile(path, "utf8"));
+  if (!path) throw new TypeError("no runner config: pass its path or set HURDLE_RUNNER_CONFIG");
+  let text;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    throw new Error(`cannot read the runner config ${path}: ${error.code ?? error.message}`);
+  }
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    throw new TypeError(`the runner config ${path} is not JSON`);
+  }
   if (config?.schemaVersion !== 1) throw new TypeError("runner config schemaVersion must be 1");
   for (const name of ABSOLUTE_PATHS) {
     if (typeof config[name] !== "string" || !isAbsolute(config[name])) {
@@ -44,6 +56,17 @@ export async function readRunnerConfig(path) {
     throw new TypeError("runner config hurdle.argv must name one --agent");
   }
   return config;
+}
+
+// For the container entrypoints: a bad config is one stderr line and exit 1,
+// not a stack trace.
+export async function readRunnerConfigOrExit(path) {
+  try {
+    return await readRunnerConfig(path);
+  } catch (error) {
+    process.stderr.write(`hurdle-runner [runner.config] ${error.message}\n`);
+    process.exit(1);
+  }
 }
 
 export const recordDir = (config, container) => join(config.runVolume, container);
